@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ Material You Dynamic Widget Palette (Dark) -->
+    <color name="widget_surface">@android:color/system_neutral1_900</color>
+    <color name="widget_surface_connected">@android:color/system_accent1_900</color>
+    <color name="widget_surface_container">@android:color/system_neutral2_800</color>
+    <color name="widget_primary">@android:color/system_accent1_200</color>
+    <color name="widget_on_primary">@android:color/system_accent1_800</color>
+    <color name="widget_primary_container">@android:color/system_accent1_700</color>
+    <color name="widget_on_primary_container">@android:color/system_accent1_100</color>
+    <color name="widget_on_surface">@android:color/system_neutral1_100</color>
+    <color name="widget_on_surface_variant">@android:color/system_neutral2_200</color>
+    <color name="widget_outline">@android:color/system_neutral2_600</color>
+    <color name="widget_outline_connected">@android:color/system_accent1_400</color>
+    <color name="widget_error">#FFFFB4AB</color>
+    <color name="widget_error_container">#FF5C1919</color>
+</resources>

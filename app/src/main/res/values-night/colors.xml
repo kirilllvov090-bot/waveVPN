@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Material 3 Widget Palette (Dark Abyss) -->
+    <color name="widget_surface">#FF0E212B</color>
+    <color name="widget_surface_connected">#FF0D2C38</color>
+    <color name="widget_surface_container">#FF18313E</color>
+    <color name="widget_primary">#FF53DCF0</color>
+    <color name="widget_on_primary">#FF00363F</color>
+    <color name="widget_primary_container">#FF004F5B</color>
+    <color name="widget_on_primary_container">#FFA7F1FF</color>
+    <color name="widget_on_surface">#FFE2F1F5</color>
+    <color name="widget_on_surface_variant">#FFA8BFC6</color>
+    <color name="widget_outline">#5944626E</color>
+    <color name="widget_outline_connected">#9953DCF0</color>
+    <color name="widget_error">#FFFFB4AB</color>
+    <color name="widget_error_container">#FF5C1919</color>
+</resources>

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="purple_200">#FFBB86FC</color>
+    <color name="purple_500">#FF6200EE</color>
+    <color name="purple_700">#FF3700B3</color>
+    <color name="teal_200">#FF03DAC5</color>
+    <color name="teal_700">#FF018786</color>
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+
+    <!-- Material 3 Widget Palette (Light Ocean) -->
+    <color name="widget_surface">#FFF3FAFC</color>
+    <color name="widget_surface_connected">#FFE3F6FA</color>
+    <color name="widget_surface_container">#FFE1EFF3</color>
+    <color name="widget_primary">#FF006877</color>
+    <color name="widget_on_primary">#FFFFFFFF</color>
+    <color name="widget_primary_container">#FF9EEFFF</color>
+    <color name="widget_on_primary_container">#FF001F25</color>
+    <color name="widget_on_surface">#FF0D1D21</color>
+    <color name="widget_on_surface_variant">#FF43585E</color>
+    <color name="widget_outline">#4D748B92</color>
+    <color name="widget_outline_connected">#80006877</color>
+    <color name="widget_error">#FFBA1A1A</color>
+    <color name="widget_error_container">#FFFFDAD6</color>
+</resources>

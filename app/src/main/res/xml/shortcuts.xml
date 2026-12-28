@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="wavevpn_toggle_vpn"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_toggle_short"
+        android:shortcutLongLabel="@string/shortcut_toggle_long"
+        android:shortcutDisabledMessage="@string/shortcut_toggle_long">
+        <intent
+            android:action="com.wavevpn.app.ACTION_TOGGLE_VPN"
+            android:targetPackage="com.aistudio.wavevpn.qvtrmk"
+            android:targetClass="com.wavevpn.app.vpn.VpnToggleActivity" />
+    </shortcut>
+</shortcuts>

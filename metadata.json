@@ -1,0 +1,6 @@
+{
+  "name": "WaveVPN",
+  "description": "Material 3 Expressive Android VPN client with Xray-core support, France & global auto-selection, split tunneling, and IP inspector.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

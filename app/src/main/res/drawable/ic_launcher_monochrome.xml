@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Material You themed monochrome shield + curling ocean wave strictly inside the 66dp safe zone -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,28 C44.5,28 36.2,31.2 31.8,35.6 C31.2,36.2 31,37 31,38 L31,51.2 C37.2,49.4 41.2,43.8 46.6,40.4 C51.6,37.2 58.6,37.6 62.6,42.2 C64.2,44.1 65.1,46.4 65.1,48.6 C61.2,45.8 55.6,46.3 53.2,49.8 C51.4,52.5 52.3,56.5 55.6,58.5 C59.8,61.0 66.4,59.6 71.2,55.2 C73.7,52.9 75.5,50.0 77,46.8 L77,38 C77,37 76.8,36.2 76.2,35.6 C71.8,31.2 63.5,28 54,28 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,80 C43.2,76.0 34.4,67.6 31.8,56.6 C38.0,55.0 42.6,49.6 48.2,46.0 C50.0,44.8 51.8,44.2 53.6,44.1 C49.2,47.6 47.4,53.8 50.2,59.2 C53.4,65.2 62.2,67.8 70.6,64.8 C73.0,63.9 75.0,62.6 76.4,61.0 C73.4,70.2 64.4,76.4 54,80 Z" />
+</vector>
