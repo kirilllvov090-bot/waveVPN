@@ -18,6 +18,7 @@ import com.wavevpn.app.vpn.TunnelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -27,11 +28,13 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 enum class ServerFilter {
@@ -675,11 +678,38 @@ class ServersViewModel @Inject constructor(
         if (currentServers.isEmpty() || transient.value.isPingingAll) return
         viewModelScope.launch {
             transient.update { it.copy(isPingingAll = true) }
-            val results = runCatching {
-                autoSelectServerUseCase.pingAllServers(currentServers) { serverId, latency ->
-                    subscriptionRepository.updateServerLatency(serverId, latency)
+            val pendingLatencies = ConcurrentHashMap<String, Long>()
+            val flushJob = viewModelScope.launch(Dispatchers.IO) {
+                while (isActive) {
+                    delay(450L)
+                    if (pendingLatencies.isNotEmpty()) {
+                        val snapshot = HashMap<String, Long>()
+                        val iter = pendingLatencies.entries.iterator()
+                        while (iter.hasNext()) {
+                            val entry = iter.next()
+                            snapshot[entry.key] = entry.value
+                            iter.remove()
+                        }
+                        if (snapshot.isNotEmpty()) {
+                            runCatching { subscriptionRepository.updateServerLatenciesBatch(snapshot) }
+                        }
+                    }
                 }
-            }.getOrDefault(emptyMap())
+            }
+            val results = try {
+                runCatching {
+                    autoSelectServerUseCase.pingAllServers(currentServers) { serverId, latency ->
+                        pendingLatencies[serverId] = latency
+                    }
+                }.getOrDefault(emptyMap())
+            } finally {
+                flushJob.cancel()
+                if (pendingLatencies.isNotEmpty()) {
+                    runCatching {
+                        subscriptionRepository.updateServerLatenciesBatch(HashMap(pendingLatencies))
+                    }
+                }
+            }
             val reachable = results.values.count { it > 0L }
             transient.update {
                 it.copy(

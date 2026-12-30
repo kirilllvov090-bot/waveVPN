@@ -22,7 +22,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,7 +79,8 @@ class SubscriptionRepository @Inject constructor(
     private val serverDao: ServerDao,
     private val settingsDataStore: com.wavevpn.app.data.preferences.SettingsDataStore,
     private val okHttpClient: OkHttpClient,
-    private val parser: SubscriptionParser
+    private val parser: SubscriptionParser,
+    private val xrayCoreWrapper: XrayCoreWrapper
 ) {
     companion object {
         private const val SUBPARSE_TAG = "SUBPARSE"
@@ -128,6 +131,11 @@ class SubscriptionRepository @Inject constructor(
 
     suspend fun updateServerLatency(serverId: String, latencyMs: Long) {
         serverDao.updateLatency(serverId, latencyMs, System.currentTimeMillis())
+    }
+
+    suspend fun updateServerLatenciesBatch(updates: Map<String, Long>) {
+        if (updates.isEmpty()) return
+        serverDao.updateLatenciesBatch(updates, System.currentTimeMillis())
     }
 
     suspend fun setServerFavorite(serverId: String, isFavorite: Boolean) = withContext(Dispatchers.IO) {
@@ -342,117 +350,146 @@ class SubscriptionRepository @Inject constructor(
             var placeholderOnlySummary: String? = null
             var lastFinalUrl: String? = null
 
-            for (userAgent in CLIENT_PROFILES) {
-                val reqBuilder = Request.Builder()
-                    .url(base.url)
-                    .header("User-Agent", userAgent)
-                    .header("Accept", "*/*")
-
-                if (hwid != null) {
-                    reqBuilder
-                        .header("x-hwid", hwid)
-                        .header("x-device-os", deviceOs)
-                        .header("x-ver-os", osVersion)
-                        .header("x-device-model", deviceModel)
+            val directClient = okHttpClient
+            val tunnelFallbackPort = xrayCoreWrapper.activeSocksPort
+            val clientsToTry = buildList {
+                add(false to directClient)
+                if (tunnelFallbackPort > 0 && xrayCoreWrapper.isCoreHealthy()) {
+                    add(true to buildVpnTunnelSubscriptionClient(tunnelFallbackPort))
                 }
+            }
 
-                try {
-                    okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-                        val finalUrl = response.request.url.toString()
-                        lastFinalUrl = finalUrl
-                        val httpCode = response.code
-                        val contentType = response.header("Content-Type").orEmpty()
-                        val hwidMaxReached = response.header("x-hwid-max-devices-reached")
-                            ?.equals("true", ignoreCase = true) == true
-                        val body = response.body?.string().orEmpty()
+            clientLoop@ for ((viaVpnTunnel, client) in clientsToTry) {
+                var hadTransportFailure = false
+                for (userAgent in CLIENT_PROFILES) {
+                    currentCoroutineContext().ensureActive()
+                    val reqBuilder = Request.Builder()
+                        .url(base.url)
+                        .header("User-Agent", userAgent)
+                        .header("Accept", "*/*")
 
-                        android.util.Log.d(
-                            SUBPARSE_TAG,
-                            "ua=$userAgent hwid=${hwid != null} finalUrl=$finalUrl code=$httpCode type=$contentType len=${body.length} maxDev=$hwidMaxReached"
-                        )
+                    if (hwid != null) {
+                        reqBuilder
+                            .header("x-hwid", hwid)
+                            .header("x-device-os", deviceOs)
+                            .header("x-ver-os", osVersion)
+                            .header("x-device-model", deviceModel)
+                    }
 
-                        if (hwidMaxReached) {
-                            lastFailure = SubscriptionFetchException(
-                                message = "Превышен лимит устройств по HWID для этой подписки. Удалите старое устройство в личном кабинете провайдера.",
-                                finalUrl = finalUrl,
-                                responsePreview = "x-hwid: ${hwid ?: "выкл"}",
-                                httpCode = httpCode
-                            )
-                            return@use
-                        }
+                    var stopTryingOtherAgents = false
+                    try {
+                        executeCallCancellable(client, reqBuilder.build()).use { response ->
+                            val finalUrl = response.request.url.toString()
+                            lastFinalUrl = finalUrl
+                            val httpCode = response.code
+                            val contentType = response.header("Content-Type").orEmpty()
+                            val hwidMaxReached = response.header("x-hwid-max-devices-reached")
+                                ?.equals("true", ignoreCase = true) == true
+                            val body = response.body?.string().orEmpty()
 
-                        if (httpCode != 200) {
-                            val snippet = body.take(200).trim()
-                            lastFailure = SubscriptionFetchException(
-                                message = "HTTP $httpCode при загрузке подписки" +
-                                    if (snippet.isNotEmpty()) ": $snippet" else "",
-                                finalUrl = finalUrl,
-                                responsePreview = body.take(300),
-                                httpCode = httpCode
-                            )
-                            return@use
-                        }
-
-                        if (body.contains("<html", ignoreCase = true) ||
-                            body.contains("<!DOCTYPE", ignoreCase = true)
-                        ) {
-                            android.util.Log.w(SUBPARSE_TAG, "HTML response for ua=$userAgent from $finalUrl")
-                            lastFailure = SubscriptionFetchException(
-                                message = "Ссылка вернула HTML-страницу. Это не подписка, а лендинг/редирект. Проверь URL в браузере.",
-                                finalUrl = finalUrl,
-                                responsePreview = body.take(300),
-                                httpCode = httpCode
-                            )
-                            return@use
-                        }
-
-                        val parseResult = try {
-                            parser.parseWithDiagnostics(
-                                rawContent = body,
-                                subscriptionId = base.id,
-                                contentType = contentType
-                            )
-                        } catch (htmlEx: com.wavevpn.app.domain.parser.SubscriptionHtmlException) {
-                            lastFailure = SubscriptionFetchException(
-                                message = htmlEx.message
-                                    ?: "Ссылка вернула HTML-страницу. Это не подписка, а лендинг/редирект. Проверь URL в браузере.",
-                                finalUrl = finalUrl,
-                                responsePreview = htmlEx.preview.ifBlank { body.take(300) },
-                                httpCode = httpCode
-                            )
-                            return@use
-                        }
-
-                        val realNodes = filterOutPlaceholders(parseResult.servers)
-                        android.util.Log.d(
-                            SUBPARSE_TAG,
-                            "ua=$userAgent format=${parseResult.formatDetected} lines=${parseResult.lineCount} total=${parseResult.servers.size} real=${realNodes.size}"
-                        )
-
-                        if (realNodes.isNotEmpty()) {
-                            winningPayload = AttemptPayload(
-                                nodes = realNodes,
-                                userInfoHeader = response.header("Subscription-Userinfo"),
-                                profileTitleHeader = response.header("Profile-Title"),
-                                finalUrl = finalUrl,
-                                formatDetected = parseResult.formatDetected,
-                                lineCount = parseResult.lineCount
-                            )
-                        } else {
-                            // Panel returned only dummy 0.0.0.0:1 warning entries -> try next client User-Agent profile
-                            placeholderOnlySummary = parseResult.servers.joinToString(" ") { it.name }
-                            android.util.Log.w(
+                            android.util.Log.d(
                                 SUBPARSE_TAG,
-                                "ua=$userAgent returned only placeholder nodes (0.0.0.0:1): $placeholderOnlySummary"
+                                "ua=$userAgent viaVpn=$viaVpnTunnel hwid=${hwid != null} finalUrl=$finalUrl code=$httpCode type=$contentType len=${body.length} maxDev=$hwidMaxReached"
                             )
+
+                            if (hwidMaxReached) {
+                                lastFailure = SubscriptionFetchException(
+                                    message = "Превышен лимит устройств по HWID для этой подписки. Удалите старое устройство в личном кабинете провайдера.",
+                                    finalUrl = finalUrl,
+                                    responsePreview = "x-hwid: ${hwid ?: "выкл"}",
+                                    httpCode = httpCode
+                                )
+                                stopTryingOtherAgents = true
+                                return@use
+                            }
+
+                            if (httpCode != 200) {
+                                val snippet = body.take(200).trim()
+                                lastFailure = SubscriptionFetchException(
+                                    message = "HTTP $httpCode при загрузке подписки" +
+                                        if (snippet.isNotEmpty()) ": $snippet" else "",
+                                    finalUrl = finalUrl,
+                                    responsePreview = body.take(300),
+                                    httpCode = httpCode
+                                )
+                                // 401/404/410/429 are definitive server responses, not User-Agent mismatches
+                                if (httpCode in setOf(401, 404, 410, 429)) {
+                                    stopTryingOtherAgents = true
+                                }
+                                return@use
+                            }
+
+                            if (body.contains("<html", ignoreCase = true) ||
+                                body.contains("<!DOCTYPE", ignoreCase = true)
+                            ) {
+                                android.util.Log.w(SUBPARSE_TAG, "HTML response for ua=$userAgent from $finalUrl")
+                                lastFailure = SubscriptionFetchException(
+                                    message = "Ссылка вернула HTML-страницу. Это не подписка, а лендинг/редирект. Проверь URL в браузере.",
+                                    finalUrl = finalUrl,
+                                    responsePreview = body.take(300),
+                                    httpCode = httpCode
+                                )
+                                return@use
+                            }
+
+                            val parseResult = try {
+                                parser.parseWithDiagnostics(
+                                    rawContent = body,
+                                    subscriptionId = base.id,
+                                    contentType = contentType
+                                )
+                            } catch (htmlEx: com.wavevpn.app.domain.parser.SubscriptionHtmlException) {
+                                lastFailure = SubscriptionFetchException(
+                                    message = htmlEx.message
+                                        ?: "Ссылка вернула HTML-страницу. Это не подписка, а лендинг/редирект. Проверь URL в браузере.",
+                                    finalUrl = finalUrl,
+                                    responsePreview = htmlEx.preview.ifBlank { body.take(300) },
+                                    httpCode = httpCode
+                                )
+                                return@use
+                            }
+
+                            val realNodes = filterOutPlaceholders(parseResult.servers)
+                            android.util.Log.d(
+                                SUBPARSE_TAG,
+                                "ua=$userAgent viaVpn=$viaVpnTunnel format=${parseResult.formatDetected} lines=${parseResult.lineCount} total=${parseResult.servers.size} real=${realNodes.size}"
+                            )
+
+                            if (realNodes.isNotEmpty()) {
+                                winningPayload = AttemptPayload(
+                                    nodes = realNodes,
+                                    userInfoHeader = response.header("Subscription-Userinfo"),
+                                    profileTitleHeader = response.header("Profile-Title"),
+                                    finalUrl = finalUrl,
+                                    formatDetected = parseResult.formatDetected,
+                                    lineCount = parseResult.lineCount
+                                )
+                            } else {
+                                // Panel returned only dummy 0.0.0.0:1 warning entries -> try next client User-Agent profile
+                                placeholderOnlySummary = parseResult.servers.joinToString(" ") { it.name }
+                                android.util.Log.w(
+                                    SUBPARSE_TAG,
+                                    "ua=$userAgent returned only placeholder nodes (0.0.0.0:1): $placeholderOnlySummary"
+                                )
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        android.util.Log.w(SUBPARSE_TAG, "ua=$userAgent viaVpn=$viaVpnTunnel attempt failed: ${e.message}")
+                        lastFailure = e
+                        if (isTransportFailure(e)) {
+                            // Don't waste 4x timeout trying 3 more User-Agents on a blocked/offline transport
+                            hadTransportFailure = true
+                            break
                         }
                     }
-                } catch (e: Exception) {
-                    android.util.Log.w(SUBPARSE_TAG, "ua=$userAgent attempt failed: ${e.message}")
-                    lastFailure = e
-                }
 
-                if (winningPayload != null) break
+                    if (winningPayload != null) break@clientLoop
+                    if (stopTryingOtherAgents) break@clientLoop
+                }
+                // Only fall back to VPN SOCKS5h tunnel if the direct request hit a transport/DPI/DNS block
+                if (!hadTransportFailure) break@clientLoop
             }
 
             val payload = winningPayload
@@ -715,6 +752,8 @@ class SubscriptionRepository @Inject constructor(
 
             Timber.d("Synced subscription %s: %d real nodes (changed=%s)", resolvedName, mergedNodes.size, changed)
             Result.success(SubscriptionSyncResult(updatedSub, mergedNodes, changed))
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Timber.w(e, "Failed to sync subscription %s", base.url)
             android.util.Log.e(SUBPARSE_TAG, "Sync exception for ${base.url}: ${e.message}", e)
@@ -725,6 +764,45 @@ class SubscriptionRepository @Inject constructor(
             Result.failure(e)
         }
     }
+
+    private fun buildVpnTunnelSubscriptionClient(socksPort: Int): OkHttpClient =
+        okHttpClient.newBuilder()
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .writeTimeout(12, TimeUnit.SECONDS)
+            .proxy(Proxy.NO_PROXY)
+            .dns(Socks5hPlaceholderDns)
+            .socketFactory(Socks5hSocketFactory(socksPort = socksPort))
+            .build()
+
+    private fun isTransportFailure(e: Throwable): Boolean =
+        e is java.net.UnknownHostException ||
+            e is java.net.ConnectException ||
+            e is java.net.SocketTimeoutException ||
+            e is javax.net.ssl.SSLException ||
+            e is java.net.NoRouteToHostException ||
+            e is java.net.SocketException
+
+    private suspend fun executeCallCancellable(client: OkHttpClient, request: Request): okhttp3.Response =
+        kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWith(Result.failure(e))
+                }
+
+                override fun onResponse(call: Call, response: okhttp3.Response) {
+                    if (cont.isActive) {
+                        cont.resumeWith(Result.success(response))
+                    } else {
+                        runCatching { response.close() }
+                    }
+                }
+            })
+        }
 
     private fun filterOutPlaceholders(nodes: List<ServerNode>): List<ServerNode> =
         nodes.filterNot { node ->
@@ -770,6 +848,7 @@ class IpCheckRepository @Inject constructor(
         var lastError: Throwable? = null
 
         for (attempt in 1..attempts) {
+            currentCoroutineContext().ensureActive()
             val client = buildClientForCheck(isVpnActive)
             val wave1 = raceIpProviders(
                 listOf(
@@ -780,6 +859,7 @@ class IpCheckRepository @Inject constructor(
             )
             if (wave1.isSuccess) return@withContext wave1
 
+            currentCoroutineContext().ensureActive()
             val wave2 = raceIpProviders(
                 listOf(
                     { fetchFromGeoJs(client, isVpnActive) },
@@ -864,10 +944,12 @@ class IpCheckRepository @Inject constructor(
                 .dns(Socks5hPlaceholderDns)
                 .socketFactory(Socks5hSocketFactory(socksPort = socksPort))
         } else {
-            // Direct or AmneziaWG TUN: prefer IPv4 records cleanly
+            // Direct or AmneziaWG TUN: bound DNS lookup so hung system DNS cannot stall OkHttp threads
             builder.dns(object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> {
-                    val all = Dns.SYSTEM.lookup(hostname)
+                    val all = com.wavevpn.app.vpn.NativeBlockingGuard.runSyncWithTimeout(3_500L) {
+                        Dns.SYSTEM.lookup(hostname)
+                    } ?: throw java.net.UnknownHostException("DNS lookup timed out for $hostname")
                     val v4 = all.filterIsInstance<Inet4Address>()
                     return if (v4.isNotEmpty()) v4 + all.filterNot { it is Inet4Address } else all
                 }

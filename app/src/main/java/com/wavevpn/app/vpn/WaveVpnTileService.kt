@@ -17,6 +17,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import timber.log.Timber
 import javax.inject.Inject
@@ -49,9 +51,23 @@ class WaveVpnTileService : TileService() {
             tileScope = it
         }
         stateCollectJob = scope.launch {
-            tunnelManager.connectionState.collect { state ->
-                renderTileState(state)
-            }
+            tunnelManager.connectionState
+                .map { state ->
+                    if (state is ConnectionState.Connected) {
+                        state.copy(
+                            downloadSpeedBps = 0L,
+                            uploadSpeedBps = 0L,
+                            totalRxBytes = 0L,
+                            totalTxBytes = 0L
+                        )
+                    } else {
+                        state
+                    }
+                }
+                .distinctUntilChanged()
+                .collect { state ->
+                    renderTileState(state)
+                }
         }
     }
 
@@ -74,13 +90,13 @@ class WaveVpnTileService : TileService() {
         val currentState = tunnelManager.connectionState.value
         when (currentState) {
             is ConnectionState.Connected,
-            is ConnectionState.Connecting -> {
+            is ConnectionState.Connecting,
+            is ConnectionState.Disconnecting -> {
                 // Silent disconnect without opening the app
                 renderTileState(ConnectionState.Disconnecting)
                 tunnelManager.disconnect()
             }
             is ConnectionState.Disconnected,
-            is ConnectionState.Disconnecting,
             is ConnectionState.Error -> {
                 val prepareIntent = VpnService.prepare(this)
                 if (prepareIntent == null) {

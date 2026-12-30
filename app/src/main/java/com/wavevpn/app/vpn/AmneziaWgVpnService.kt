@@ -12,6 +12,7 @@ import android.net.NetworkCapabilities
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
+import android.os.Process
 import android.system.OsConstants
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -58,6 +59,8 @@ class AmneziaWgVpnService : VpnService() {
         const val EXTRA_INI_CONFIG = "extra_ini_config"
         const val EXTRA_SELECTION_MODE = "extra_selection_mode"
         const val EXTRA_CONNECT_GENERATION = "extra_connect_generation"
+        const val EXTRA_CANCEL_GENERATION = "extra_cancel_generation"
+        const val EXTRA_SILENT_HANDOFF = "extra_silent_handoff"
         const val EXTRA_IPV6_ENABLED = "extra_ipv6_enabled"
         const val EXTRA_DNS_PRIMARY = "extra_dns_primary"
         const val EXTRA_DNS_SECONDARY = "extra_dns_secondary"
@@ -81,6 +84,8 @@ class AmneziaWgVpnService : VpnService() {
 
         private const val CHANNEL_ID = "wave_vpn_tunnel_channel"
         private const val NOTIFICATION_ID = 4202
+        private const val CONFIG_PREP_TIMEOUT_MS = 5_000L
+        private const val AWG_START_TIMEOUT_MS = 10_000L
     }
 
     private data class ActiveAwgRequest(
@@ -112,10 +117,16 @@ class AmneziaWgVpnService : VpnService() {
     private var currentGeneration: Long = 0L
 
     @Volatile
+    private var minAcceptedGeneration: Long = 0L
+
+    @Volatile
     private var lastStartId: Int = -1
 
     @Volatile
     private var lastPhysicalNetworkHandle: Long = -1L
+
+    @Volatile
+    private var establishedNetworkHandle: Long = -1L
 
     @Volatile
     private var lastPhysicalIsCellular: Boolean = false
@@ -137,21 +148,25 @@ class AmneziaWgVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_DISCONNECT -> {
+                val cancelGen = intent.getLongExtra(EXTRA_CANCEL_GENERATION, 0L)
+                val silentHandoff = intent.getBooleanExtra(EXTRA_SILENT_HANDOFF, false)
+                minAcceptedGeneration = maxOf(minAcceptedGeneration, cancelGen, currentGeneration + 1L)
                 isStopping = true
                 val fromNotification = intent.getBooleanExtra(EXTRA_FROM_NOTIFICATION, false)
                 establishJob?.cancel()
                 networkHandoffJob?.cancel()
                 monitorJob?.cancel()
+                val reportGen = if (cancelGen != 0L) cancelGen else currentGeneration
                 scheduleStopTunnelAndSelf(
                     errorMessage = null,
-                    generation = currentGeneration,
+                    generation = reportGen,
                     stopStartId = startId,
-                    forceExternalBroadcast = fromNotification
+                    forceExternalBroadcast = fromNotification,
+                    notifyManager = !silentHandoff
                 )
                 return START_NOT_STICKY
             }
             ACTION_CONNECT -> {
-                isStopping = false
                 val req = ActiveAwgRequest(
                     serverId = intent.getStringExtra(EXTRA_SERVER_ID).orEmpty(),
                     serverName = intent.getStringExtra(EXTRA_SERVER_NAME).orEmpty().ifBlank { "AmneziaWG" },
@@ -169,15 +184,24 @@ class AmneziaWgVpnService : VpnService() {
                     splitPackages = intent.getStringArrayListExtra(EXTRA_SPLIT_PACKAGES)?.toSet().orEmpty(),
                     showSpeed = intent.getBooleanExtra(EXTRA_SHOW_SPEED, true)
                 )
-                currentGeneration = req.generation
-                activeRequest = req
 
+                val staleBeforeStart = req.generation != 0L && req.generation < minAcceptedGeneration
+
+                // Always promote before stopping to satisfy Android O+ startForegroundService() rule
                 val promoted = promoteForeground(
                     buildNotification(
                         title = "WaveVPN • Подключение…",
                         subtitle = "Запускаем защищённый туннель ${req.protocolBadge}"
                     )
                 )
+                if (staleBeforeStart) {
+                    Log.d(TAG, "Discarding stale AWG ACTION_CONNECT gen=${req.generation} (min=$minAcceptedGeneration)")
+                    if (isStopping || !awgCore.isRunning) {
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                        stopSelfResult(startId)
+                    }
+                    return START_NOT_STICKY
+                }
                 if (!promoted) {
                     sendDisconnectedBroadcast(
                         req.generation,
@@ -187,11 +211,18 @@ class AmneziaWgVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
 
+                isStopping = false
+                currentGeneration = req.generation
+                activeRequest = req
+
                 networkHandoffJob?.cancel()
                 establishJob?.cancel()
                 establishJob = serviceScope.launch {
                     establishMutex.withLock {
-                        if (isStopping || currentGeneration != req.generation) return@withLock
+                        if (isStaleConnect(req.generation)) {
+                            releaseForegroundIfIdle(startId, req.generation)
+                            return@withLock
+                        }
                         establishAwgTunnel(req, startId)
                     }
                 }
@@ -202,6 +233,7 @@ class AmneziaWgVpnService : VpnService() {
 
     override fun onRevoke() {
         Log.w(TAG, "VPN permission revoked by system")
+        minAcceptedGeneration = maxOf(minAcceptedGeneration, currentGeneration + 1L)
         isStopping = true
         establishJob?.cancel()
         networkHandoffJob?.cancel()
@@ -216,6 +248,7 @@ class AmneziaWgVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        minAcceptedGeneration = maxOf(minAcceptedGeneration, currentGeneration + 1L)
         isStopping = true
         unregisterNetworkMonitor()
         establishJob?.cancel()
@@ -223,31 +256,66 @@ class AmneziaWgVpnService : VpnService() {
         monitorJob?.cancel()
         val scopeToCancel = serviceScope
         CoroutineScope(Dispatchers.IO).launch(NonCancellable) {
-            val locked = withTimeoutOrNull(1200L) {
+            var cleanStop = true
+            val locked = withTimeoutOrNull(750L) {
                 establishMutex.withLock {
-                    withTimeoutOrNull(1000L) { runCatching { awgCore.stopTunnel() } }
+                    val stopped = withTimeoutOrNull(850L) {
+                        runCatching { awgCore.stopTunnel() }.getOrDefault(false)
+                    }
+                    if (stopped != true) {
+                        cleanStop = runCatching { awgCore.forceTurnOffNow() }.getOrDefault(false)
+                    }
                 }
                 true
             }
             if (locked == null) {
-                runCatching { awgCore.forceTurnOffNow() }
+                cleanStop = runCatching { awgCore.forceTurnOffNow() }.getOrDefault(false)
             }
             scopeToCancel.cancel()
+            if (!cleanStop) {
+                Log.w(TAG, "Native AWG teardown hung in onDestroy; terminating isolated :awg process to release TUN fd")
+                delay(120L)
+                Process.killProcess(Process.myPid())
+            }
         }
         super.onDestroy()
+    }
+
+    private fun isStaleConnect(generation: Long): Boolean {
+        if (isStopping) return true
+        if (generation != 0L && (generation < minAcceptedGeneration || currentGeneration != generation)) {
+            return true
+        }
+        return false
+    }
+
+    private fun releaseForegroundIfIdle(startId: Int, generation: Long) {
+        if (!isStaleConnect(generation)) return
+        if (isStopping || lastStartId == startId) {
+            activeRequest = null
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            if (lastStartId == startId) {
+                stopSelfResult(startId)
+            } else if (isStopping) {
+                stopSelf()
+            }
+        }
     }
 
     private suspend fun establishAwgTunnel(req: ActiveAwgRequest, startId: Int) {
         try {
             currentCoroutineContext().ensureActive()
-            if (isStopping || currentGeneration != req.generation) return
+            if (isStaleConnect(req.generation)) {
+                releaseForegroundIfIdle(startId, req.generation)
+                return
+            }
 
             // Unregister network monitor BEFORE stopping old TUN so switching servers
             // never triggers a stale networkHandoffJob back to the previous config.
             unregisterNetworkMonitor()
             networkHandoffJob?.cancel()
             monitorJob?.cancel()
-            val stoppedOld = withTimeoutOrNull(1500L) {
+            val stoppedOld = withTimeoutOrNull(1200L) {
                 runCatching { awgCore.stopTunnel() }
                 true
             }
@@ -261,12 +329,30 @@ class AmneziaWgVpnService : VpnService() {
             }
 
             // 1. Parse, sanitize, pre-resolve endpoint IP, load libam-go.so, and build AWG-Quick INI string
-            //    (supporting WireGuard, AmneziaWG 1.0, 1.5, and 2.0) BEFORE establishing/detaching TUN FD.
-            val awgConfig = awgCore.parseSanitizedConfig(req.rawIni, preferIpv6 = req.ipv6Enabled)
-            val awgQuickConfig = awgCore.prepareAwgTurnOnConfig(awgConfig, preferIpv6 = req.ipv6Enabled)
+            //    with a strict cancellable timeout BEFORE establishing/detaching TUN FD.
+            val prepared = NativeBlockingGuard.runCancellable(timeoutMs = CONFIG_PREP_TIMEOUT_MS) {
+                val awgConfig = awgCore.parseSanitizedConfig(req.rawIni, preferIpv6 = req.ipv6Enabled)
+                val awgQuickConfig = awgCore.prepareAwgTurnOnConfig(awgConfig, preferIpv6 = req.ipv6Enabled)
+                awgConfig to awgQuickConfig
+            }
+            val (awgConfig, awgQuickConfig) = when (prepared) {
+                is BlockingCallResult.Success -> prepared.value
+                is BlockingCallResult.Failure -> throw prepared.error
+                BlockingCallResult.TimedOut -> {
+                    tearDownLocked(
+                        "Превышено время подготовки конфигурации AmneziaWG",
+                        req.generation,
+                        stopStartId = startId
+                    )
+                    return
+                }
+            }
 
             currentCoroutineContext().ensureActive()
-            if (isStopping || currentGeneration != req.generation) return
+            if (isStaleConnect(req.generation)) {
+                releaseForegroundIfIdle(startId, req.generation)
+                return
+            }
 
             val iface = awgConfig.`interface`
             val mtu = iface.mtu.orElse(1280).coerceIn(1200, 1420)
@@ -313,8 +399,13 @@ class AmneziaWgVpnService : VpnService() {
                 }
             }
             if (!addedDns) {
-                runCatching { builder.addDnsServer(req.dnsPrimary) }
-                runCatching { builder.addDnsServer(req.dnsSecondary) }
+                var fallbackOk = false
+                runCatching { builder.addDnsServer(req.dnsPrimary); fallbackOk = true }
+                runCatching { builder.addDnsServer(req.dnsSecondary); fallbackOk = true }
+                if (!fallbackOk) {
+                    runCatching { builder.addDnsServer("1.1.1.1") }
+                    runCatching { builder.addDnsServer("8.8.8.8") }
+                }
             }
 
             var addedRoutes = false
@@ -349,7 +440,10 @@ class AmneziaWgVpnService : VpnService() {
 
             applySplitTunneling(builder, req)
 
-            if (isStopping || currentGeneration != req.generation) return
+            if (isStaleConnect(req.generation)) {
+                releaseForegroundIfIdle(startId, req.generation)
+                return
+            }
 
             val pfd = builder.establish()
             if (pfd == null) {
@@ -360,8 +454,9 @@ class AmneziaWgVpnService : VpnService() {
                 )
                 return
             }
-            if (isStopping || currentGeneration != req.generation) {
+            if (isStaleConnect(req.generation)) {
                 runCatching { pfd.close() }
+                releaseForegroundIfIdle(startId, req.generation)
                 return
             }
 
@@ -369,18 +464,33 @@ class AmneziaWgVpnService : VpnService() {
 
             // Detach FD for GoBackend ownership (closed automatically inside startTunnel on failure)
             val detachedFd = pfd.detachFd()
-            val coreResult = awgCore.startTunnel(
-                awgQuickConfig = awgQuickConfig,
-                detachedTunFd = detachedFd,
-                protectSocket = { socketFd -> protect(socketFd) }
-            )
+            val coreResult = withTimeoutOrNull(AWG_START_TIMEOUT_MS) {
+                awgCore.startTunnel(
+                    awgQuickConfig = awgQuickConfig,
+                    detachedTunFd = detachedFd,
+                    protectSocket = { socketFd -> protect(socketFd) }
+                )
+            }
+            if (coreResult == null) {
+                val clean = runCatching { awgCore.forceTurnOffNow() }.getOrDefault(false)
+                tearDownLocked(
+                    "Превышено время запуска AmneziaWG. Попробуйте другой сервер.",
+                    req.generation,
+                    stopStartId = startId
+                )
+                if (!clean && isStopping) {
+                    delay(180L)
+                    Process.killProcess(Process.myPid())
+                }
+                return
+            }
             if (coreResult.isFailure) {
                 val msg = coreResult.exceptionOrNull()?.localizedMessage ?: "неизвестная ошибка"
                 tearDownLocked("Ошибка запуска AmneziaWG: $msg", req.generation, stopStartId = startId)
                 return
             }
 
-            if (isStopping || currentGeneration != req.generation) {
+            if (isStaleConnect(req.generation)) {
                 tearDownLocked(null, req.generation, stopStartId = startId)
                 return
             }
@@ -396,13 +506,13 @@ class AmneziaWgVpnService : VpnService() {
             startStatsMonitor(req)
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
-                val stopped = withTimeoutOrNull(1200L) {
-                    runCatching { awgCore.stopTunnel() }
-                    true
+                val stopped = withTimeoutOrNull(900L) {
+                    runCatching { awgCore.stopTunnel() }.getOrDefault(false)
                 }
-                if (stopped == null) {
+                if (stopped != true) {
                     runCatching { awgCore.forceTurnOffNow() }
                 }
+                releaseForegroundIfIdle(startId, req.generation)
             }
             throw ce
         } catch (err: Throwable) {
@@ -454,6 +564,20 @@ class AmneziaWgVpnService : VpnService() {
                     )
                 }
             }
+
+            // If native AmneziaWG stopped unexpectedly while this session was still active, clean up UI/notification
+            if (isActive && !isStopping && currentGeneration == req.generation && !awgCore.isRunning) {
+                Log.w(TAG, "AmneziaWG core stopped unexpectedly for gen=${req.generation}; tearing down cleanly")
+                establishMutex.withLock {
+                    if (!isStopping && currentGeneration == req.generation && !awgCore.isRunning) {
+                        tearDownLocked(
+                            errorMessage = "Туннель AmneziaWG неожиданно остановился",
+                            generation = req.generation,
+                            stopStartId = lastStartId
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -468,7 +592,7 @@ class AmneziaWgVpnService : VpnService() {
 
                 val handle = network.networkHandle
                 val isCellular = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                val previousHandle = lastPhysicalNetworkHandle
+                val previousEstablished = establishedNetworkHandle
                 val previousCellular = lastPhysicalIsCellular
 
                 runCatching { setUnderlyingNetworks(null) }
@@ -478,14 +602,18 @@ class AmneziaWgVpnService : VpnService() {
                 // Re-protect active WG UDP sockets immediately on any network event
                 awgCore.protectCurrentSockets { fd -> protect(fd) }
 
-                val genuinelySwitched = previousHandle != -1L && handle != previousHandle
+                val genuinelySwitched = previousEstablished != -1L && handle != previousEstablished
                 val req = activeRequest
                 if (genuinelySwitched && req != null && !isStopping) {
-                    Log.i(TAG, "Physical network changed (handle=$previousHandle -> $handle, cellular=$previousCellular -> $isCellular); refreshing AWG tunnel")
+                    Log.i(TAG, "Physical network changed (handle=$previousEstablished -> $handle, cellular=$previousCellular -> $isCellular); refreshing AWG tunnel")
                     networkHandoffJob?.cancel()
                     networkHandoffJob = serviceScope.launch {
                         delay(1800L)
                         if (isStopping || currentGeneration != req.generation) return@launch
+                        val livePhysical = findActivePhysicalNetwork()?.networkHandle ?: lastPhysicalNetworkHandle
+                        if (livePhysical == establishedNetworkHandle) {
+                            return@launch
+                        }
                         val latestReq = activeRequest ?: req
                         if (awgCore.isRunning) {
                             establishMutex.withLock {
@@ -554,6 +682,7 @@ class AmneziaWgVpnService : VpnService() {
             setUnderlyingNetworks(null)
             if (network != null) {
                 lastPhysicalNetworkHandle = network.networkHandle
+                establishedNetworkHandle = network.networkHandle
                 lastPhysicalIsCellular = isNetworkCellular(network)
             }
         }
@@ -586,13 +715,14 @@ class AmneziaWgVpnService : VpnService() {
         errorMessage: String? = null,
         generation: Long = currentGeneration,
         stopStartId: Int? = null,
-        forceExternalBroadcast: Boolean = false
+        forceExternalBroadcast: Boolean = false,
+        notifyManager: Boolean = true
     ) {
         serviceScope.launch(NonCancellable) {
-            val acquired = withTimeoutOrNull(1500L) {
+            val acquired = withTimeoutOrNull(600L) {
                 establishMutex.withLock {
                     if (!isStopping) return@withLock
-                    tearDownLocked(errorMessage, generation, stopStartId, forceExternalBroadcast)
+                    tearDownLocked(errorMessage, generation, stopStartId, forceExternalBroadcast, notifyManager)
                 }
                 true
             }
@@ -602,12 +732,22 @@ class AmneziaWgVpnService : VpnService() {
                 networkHandoffJob?.cancel()
                 monitorJob?.cancel()
                 lastPhysicalNetworkHandle = -1L
-                runCatching { awgCore.forceTurnOffNow() }
+                val clean = runCatching { awgCore.forceTurnOffNow() }.getOrDefault(false)
                 activeRequest = null
-                sendDisconnectedBroadcast(generation, errorMessage, forceExternalBroadcast)
+                if (notifyManager) {
+                    sendDisconnectedBroadcast(generation, errorMessage, forceExternalBroadcast)
+                }
                 if (isStopping) {
                     runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                     stopSelf()
+                    // Isolated :awg process emergency kill if native Go hung while holding a detached TUN fd
+                    if (!clean || awgCore.isRunning) {
+                        Log.w(TAG, "Native AWG core hung during disconnect; killing isolated :awg process to drop TUN")
+                        delay(200L)
+                        if (isStopping) {
+                            Process.killProcess(Process.myPid())
+                        }
+                    }
                 }
             }
         }
@@ -617,23 +757,28 @@ class AmneziaWgVpnService : VpnService() {
         errorMessage: String? = null,
         generation: Long = currentGeneration,
         stopStartId: Int? = null,
-        forceExternalBroadcast: Boolean = false
+        forceExternalBroadcast: Boolean = false,
+        notifyManager: Boolean = true
     ) = withContext(NonCancellable) {
         unregisterNetworkMonitor()
         networkHandoffJob?.cancel()
         monitorJob?.cancel()
         lastPhysicalNetworkHandle = -1L
-        val stopped = withTimeoutOrNull(1500L) {
-            runCatching { awgCore.stopTunnel() }
-            true
+        var clean = true
+        val stopped = withTimeoutOrNull(1100L) {
+            runCatching { awgCore.stopTunnel() }.getOrDefault(false)
         }
-        if (stopped == null) {
-            runCatching { awgCore.forceTurnOffNow() }
+        if (stopped != true) {
+            clean = runCatching { awgCore.forceTurnOffNow() }.getOrDefault(false)
         }
         activeRequest = null
-        sendDisconnectedBroadcast(generation, errorMessage, forceExternalBroadcast)
+        if (notifyManager) {
+            sendDisconnectedBroadcast(generation, errorMessage, forceExternalBroadcast)
+        }
 
-        val stillOwnsLifecycle = isStopping || (generation == 0L || currentGeneration == generation)
+        val stillOwnsLifecycle = isStopping ||
+            (generation == 0L || currentGeneration == generation) ||
+            (generation != 0L && generation < minAcceptedGeneration)
         val noNewerStartCommand = isStopping || stopStartId == null || lastStartId == stopStartId
         if (stillOwnsLifecycle && noNewerStartCommand) {
             isStopping = true
@@ -642,6 +787,13 @@ class AmneziaWgVpnService : VpnService() {
                 stopSelfResult(stopStartId)
             } else {
                 stopSelf()
+            }
+            if (!clean) {
+                Log.w(TAG, "Native AWG stopTunnel timed out; killing isolated :awg process to guarantee TUN close")
+                delay(180L)
+                if (isStopping) {
+                    Process.killProcess(Process.myPid())
+                }
             }
         }
     }

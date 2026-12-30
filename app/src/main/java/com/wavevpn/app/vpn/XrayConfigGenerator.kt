@@ -229,8 +229,8 @@ object XrayConfigGenerator {
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .forEach { orderedServers.add(it) }
-        orderedServers.add(settings.dnsPrimary.ifBlank { "1.1.1.1" })
-        orderedServers.add(settings.dnsSecondary.ifBlank { "8.8.8.8" })
+        orderedServers.add(sanitizeDnsServer(settings.dnsPrimary, "1.1.1.1"))
+        orderedServers.add(sanitizeDnsServer(settings.dnsSecondary, "8.8.8.8"))
         orderedServers.add("https+local://1.1.1.1/dns-query")
         orderedServers.add("localhost")
 
@@ -542,9 +542,28 @@ object XrayConfigGenerator {
         appendLine("  udp: 'udp'")
         appendLine("misc:")
         appendLine("  task-stack-size: 81920")
-        appendLine("  connect-timeout: 5000")
+        appendLine("  connect-timeout: 8000")
         appendLine("  read-write-timeout: 60000")
         append("  log-level: warn")
+    }
+
+    internal fun sanitizeDnsServer(raw: String, fallback: String): String {
+        val trimmed = raw.trim().removePrefix("[").removeSuffix("]")
+        if (trimmed.isEmpty()) return fallback
+        // Strict IPv4 check
+        val ipv4Parts = trimmed.split('.')
+        if (ipv4Parts.size == 4 && ipv4Parts.all { part ->
+                part.isNotEmpty() && part.all(Char::isDigit) && (part.toIntOrNull() in 0..255)
+            }
+        ) {
+            return trimmed
+        }
+        // Strict IPv6 literal check (must contain at least 2 colons and only hex digits, colons, or embedded IPv4 dots)
+        val colonCount = trimmed.count { it == ':' }
+        if (colonCount >= 2 && trimmed.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }) {
+            return trimmed
+        }
+        return fallback
     }
 
     private fun shouldUseTlsFragment(server: ServerNode, settings: AppSettings): Boolean {

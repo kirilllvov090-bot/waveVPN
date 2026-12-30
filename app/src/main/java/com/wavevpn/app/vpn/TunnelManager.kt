@@ -32,11 +32,14 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -53,12 +56,24 @@ class TunnelManager @Inject constructor(
     private val autoSelectServerUseCase: AutoSelectServerUseCase,
     val xrayCoreWrapper: XrayCoreWrapper
 ) {
+    companion object {
+        private const val AUTO_SELECT_TIMEOUT_MS = 22_000L
+        private const val MANUAL_SELECT_TIMEOUT_MS = 5_000L
+        private const val OVERALL_CONNECT_WATCHDOG_MS = 32_000L
+        private const val SERVICE_CONNECT_WATCHDOG_MS = 16_000L
+        private const val FAILED_SERVER_TTL_MS = 5 * 60_000L
+        private const val MAX_FAILOVERS_PER_WINDOW = 5
+        private const val FAILOVER_WINDOW_MS = 2 * 60_000L
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectGeneration = AtomicLong(0L)
     private val lastConnectRequestMs = AtomicLong(0L)
     private val jobLock = Any()
+    private val serviceDispatchLock = Any()
     private var activeConnectJob: Job? = null
     private var reapplySettingsJob: Job? = null
+    private var connectWatchdogJob: Job? = null
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -69,7 +84,10 @@ class TunnelManager @Inject constructor(
     private val _statusBanner = MutableStateFlow<String?>(null)
     val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
-    private val failedServerIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+    // Remember recently failed servers with a 5-minute TTL so failover never ping-pongs A -> B -> A
+    private val failedServerTimestamps = ConcurrentHashMap<String, Long>()
+    private val failoverBurstCount = AtomicInteger(0)
+    private val failoverWindowStartMs = AtomicLong(0L)
 
     @Volatile
     private var activeServiceIsAwg: Boolean = false
@@ -79,6 +97,9 @@ class TunnelManager @Inject constructor(
 
     @Volatile
     private var awgServiceStarted: Boolean = false
+
+    @Volatile
+    private var serviceLaunchInFlight: Boolean = false
 
     @Volatile
     private var pendingAwgServer: ServerNode? = null
@@ -94,8 +115,11 @@ class TunnelManager @Inject constructor(
                 AmneziaWgVpnService.BROADCAST_CONNECTED -> {
                     if (generation != 0L && !isCurrentGeneration(generation)) {
                         val stateNow = _connectionState.value
-                        if (stateNow is ConnectionState.Disconnected || stateNow is ConnectionState.Disconnecting) {
-                            sendDisconnectIntent()
+                        if (stateNow is ConnectionState.Disconnected ||
+                            stateNow is ConnectionState.Disconnecting ||
+                            stateNow is ConnectionState.Error
+                        ) {
+                            sendDisconnectIntent(connectGeneration.get())
                         }
                         return
                     }
@@ -200,7 +224,8 @@ class TunnelManager @Inject constructor(
                 }
         }
 
-        // Sync home screen widgets when subscription servers or ping/favorite status change
+        // Sync home screen widgets when subscription servers or ping/favorite status change (throttled
+        // so bulk ping sweeps never storm AppWidget IPC broadcasts)
         scope.launch {
             subscriptionRepository.serversFlow
                 .map { list ->
@@ -211,8 +236,10 @@ class TunnelManager @Inject constructor(
                     )
                 }
                 .distinctUntilChanged()
+                .conflate()
                 .collect {
                     WaveWidgetUpdater.requestUpdateAll(context)
+                    delay(1_200L)
                 }
         }
     }
@@ -245,6 +272,7 @@ class TunnelManager @Inject constructor(
     }
 
     fun connect(forceServerId: String? = null) {
+        resetFailoverHistory()
         launchConnectJob { generation ->
             connectInternal(
                 generation = generation,
@@ -252,6 +280,26 @@ class TunnelManager @Inject constructor(
                 isFailover = false
             )
         }
+    }
+
+    private fun resetFailoverHistory() {
+        failedServerTimestamps.clear()
+        failoverBurstCount.set(0)
+        failoverWindowStartMs.set(0L)
+    }
+
+    private fun activeFailedServerIds(nowMs: Long = SystemClock.elapsedRealtime()): Set<String> {
+        val expired = mutableListOf<String>()
+        val active = HashSet<String>()
+        for ((id, failedAt) in failedServerTimestamps) {
+            if (nowMs - failedAt > FAILED_SERVER_TTL_MS) {
+                expired.add(id)
+            } else {
+                active.add(id)
+            }
+        }
+        expired.forEach { failedServerTimestamps.remove(it) }
+        return active
     }
 
     /**
@@ -287,59 +335,87 @@ class TunnelManager @Inject constructor(
      * and reliably tears down BOTH VPN services so a stuck tunnel can never remain active.
      */
     fun disconnect() {
-        val cancelGeneration = connectGeneration.incrementAndGet()
-        synchronized(jobLock) {
-            activeConnectJob?.cancel()
-            activeConnectJob = null
-            reapplySettingsJob?.cancel()
-            reapplySettingsJob = null
+        val cancelGeneration: Long
+        val shouldDispatchStop: Boolean
+        synchronized(serviceDispatchLock) {
+            cancelGeneration = connectGeneration.incrementAndGet()
+            synchronized(jobLock) {
+                activeConnectJob?.cancel()
+                activeConnectJob = null
+                reapplySettingsJob?.cancel()
+                reapplySettingsJob = null
+                connectWatchdogJob?.cancel()
+                connectWatchdogJob = null
+            }
+
+            val previousState = _connectionState.value
+            val hasLingeringVpn = xrayServiceStarted ||
+                awgServiceStarted ||
+                activeServiceIsAwg ||
+                serviceLaunchInFlight ||
+                isVpnTransportActive()
+            pendingAwgServer = null
+            serviceLaunchInFlight = false
+            settingsDataStore.cacheActiveSessionSync(connected = false)
+
+            when (previousState) {
+                is ConnectionState.Disconnected -> {
+                    shouldDispatchStop = hasLingeringVpn
+                }
+                is ConnectionState.Connecting,
+                is ConnectionState.Error -> {
+                    // Instant cancellation feedback for the user
+                    _connectionState.value = ConnectionState.Disconnected
+                    _statusBanner.value = null
+                    _activeServer.value = null
+                    shouldDispatchStop = true
+                }
+                is ConnectionState.Connected -> {
+                    _connectionState.value = ConnectionState.Disconnecting
+                    _activeServer.value = null
+                    shouldDispatchStop = true
+                }
+                is ConnectionState.Disconnecting -> {
+                    _activeServer.value = null
+                    shouldDispatchStop = true
+                }
+            }
+
+            // Dispatch ACTION_DISCONNECT synchronously under serviceDispatchLock so no concurrent
+            // startVpnService() can ever enqueue ACTION_CONNECT after ACTION_DISCONNECT!
+            if (shouldDispatchStop) {
+                sendDisconnectIntentLocked(cancelGeneration)
+            }
         }
 
-        val previousState = _connectionState.value
-        val hasLingeringVpn = xrayServiceStarted || awgServiceStarted || activeServiceIsAwg || isVpnTransportActive()
-        pendingAwgServer = null
-        settingsDataStore.cacheActiveSessionSync(connected = false)
-
-        when (previousState) {
-            is ConnectionState.Disconnected -> {
-                if (!hasLingeringVpn) return
-            }
-            is ConnectionState.Connecting,
-            is ConnectionState.Error -> {
-                // Instant cancellation feedback for the user
-                _connectionState.value = ConnectionState.Disconnected
-                _statusBanner.value = null
-                _activeServer.value = null
-            }
-            is ConnectionState.Connected -> {
-                _connectionState.value = ConnectionState.Disconnecting
-                _activeServer.value = null
-            }
-            is ConnectionState.Disconnecting -> {
-                _activeServer.value = null
-            }
-        }
+        if (!shouldDispatchStop) return
 
         scope.launch {
-            // Send disconnect intent BEFORE suspending DataStore I/O, guarded by cancelGeneration,
-            // so a rapid Disconnect -> Connect sequence never fires a delayed stale ACTION_DISCONNECT!
-            if (isCurrentGeneration(cancelGeneration)) {
-                sendDisconnectIntent()
-            }
             if (isCurrentGeneration(cancelGeneration)) {
                 runCatching { settingsDataStore.setLastConnectedState(false) }
             }
-            delay(320L)
+            delay(300L)
             if (isCurrentGeneration(cancelGeneration) &&
                 _connectionState.value is ConnectionState.Disconnecting
             ) {
                 _connectionState.value = ConnectionState.Disconnected
             }
-            // Watchdog fallback: if Android still reports an active VPN transport after 1.4s
-            // (e.g., native core hung during teardown), force-stop both VPN services cleanly.
-            delay(1100L)
+            // Multi-stage post-cancel watchdog: catches late-arriving TUN creation or hung native teardown
+            delay(450L)
             if (isCurrentGeneration(cancelGeneration) && isVpnTransportActive()) {
-                Timber.w("VPN transport still active after disconnect; forcing service stop")
+                Timber.w("VPN transport still active 750ms after cancel; resending disconnect")
+                sendDisconnectIntent(cancelGeneration)
+            }
+            delay(950L)
+            if (isCurrentGeneration(cancelGeneration) && isVpnTransportActive()) {
+                Timber.w("VPN transport still active 1.7s after cancel; forcing service stop")
+                sendDisconnectIntent(cancelGeneration)
+                forceStopBothServices()
+            }
+            delay(1500L)
+            if (isCurrentGeneration(cancelGeneration) && isVpnTransportActive()) {
+                Timber.w("VPN transport still active 3.2s after cancel; repeating force service stop")
+                sendDisconnectIntent(cancelGeneration)
                 forceStopBothServices()
             }
         }
@@ -350,25 +426,30 @@ class TunnelManager @Inject constructor(
      * so any in-flight connect or settings-reapply job is cancelled immediately.
      */
     internal fun onExternalDisconnectRequested(errorMessage: String? = null) {
-        connectGeneration.incrementAndGet()
-        synchronized(jobLock) {
-            activeConnectJob?.cancel()
-            activeConnectJob = null
-            reapplySettingsJob?.cancel()
-            reapplySettingsJob = null
+        synchronized(serviceDispatchLock) {
+            connectGeneration.incrementAndGet()
+            synchronized(jobLock) {
+                activeConnectJob?.cancel()
+                activeConnectJob = null
+                reapplySettingsJob?.cancel()
+                reapplySettingsJob = null
+                connectWatchdogJob?.cancel()
+                connectWatchdogJob = null
+            }
+            pendingAwgServer = null
+            xrayServiceStarted = false
+            awgServiceStarted = false
+            activeServiceIsAwg = false
+            serviceLaunchInFlight = false
+            _activeServer.value = null
+            settingsDataStore.cacheActiveSessionSync(connected = false)
+            _connectionState.value = if (errorMessage != null) {
+                ConnectionState.Error(errorMessage)
+            } else {
+                ConnectionState.Disconnected
+            }
+            _statusBanner.value = errorMessage
         }
-        pendingAwgServer = null
-        xrayServiceStarted = false
-        awgServiceStarted = false
-        activeServiceIsAwg = false
-        _activeServer.value = null
-        settingsDataStore.cacheActiveSessionSync(connected = false)
-        _connectionState.value = if (errorMessage != null) {
-            ConnectionState.Error(errorMessage)
-        } else {
-            ConnectionState.Disconnected
-        }
-        _statusBanner.value = errorMessage
         scope.launch {
             runCatching { settingsDataStore.setLastConnectedState(false) }
         }
@@ -380,9 +461,9 @@ class TunnelManager @Inject constructor(
         autoCountryCode: String? = null,
         customAutoId: String? = null
     ) {
+        resetFailoverHistory()
         launchConnectJob { generation ->
             settingsDataStore.setSelectionMode(mode, serverId, autoCountryCode, customAutoId)
-            failedServerIds.clear()
             connectInternal(
                 generation = generation,
                 forceServerId = serverId,
@@ -401,9 +482,9 @@ class TunnelManager @Inject constructor(
             reapplySettingsJob?.cancel()
             reapplySettingsJob = null
         }
+        resetFailoverHistory()
         scope.launch {
             settingsDataStore.setSelectionMode(mode, serverId, autoCountryCode, customAutoId)
-            failedServerIds.clear()
         }
     }
 
@@ -443,9 +524,9 @@ class TunnelManager @Inject constructor(
                     targetServer = null
                 )
             }
+            resetFailoverHistory()
             launchConnectJob { generation ->
                 settingsDataStore.setSelectionMode(mode, serverId, autoCountryCode, customAutoId)
-                failedServerIds.clear()
                 connectInternal(
                     generation = generation,
                     forceServerId = serverId,
@@ -457,9 +538,9 @@ class TunnelManager @Inject constructor(
                 reapplySettingsJob?.cancel()
                 reapplySettingsJob = null
             }
+            resetFailoverHistory()
             scope.launch {
                 settingsDataStore.setSelectionMode(mode, serverId, autoCountryCode, customAutoId)
-                failedServerIds.clear()
             }
         }
     }
@@ -532,8 +613,23 @@ class TunnelManager @Inject constructor(
             if (!settings.autoFailover) return@launch
             if (_connectionState.value !is ConnectionState.Connected) return@launch
 
+            val now = SystemClock.elapsedRealtime()
+            val windowStart = failoverWindowStartMs.get()
+            if (windowStart == 0L || now - windowStart > FAILOVER_WINDOW_MS) {
+                failoverWindowStartMs.set(now)
+                failoverBurstCount.set(1)
+            } else {
+                val count = failoverBurstCount.incrementAndGet()
+                if (count > MAX_FAILOVERS_PER_WINDOW) {
+                    Timber.w("Failover burst limit (%d) reached; disconnecting cleanly to avoid loop", MAX_FAILOVERS_PER_WINDOW)
+                    _statusBanner.value = "Не удалось найти стабильный сервер. Проверьте сеть и попробуйте снова."
+                    disconnect()
+                    return@launch
+                }
+            }
+
             Timber.w("Failover triggered for server %s", failedServerId)
-            failedServerIds.add(failedServerId)
+            failedServerTimestamps[failedServerId] = now
             _statusBanner.value = "Обрыв связи — переключаемся на следующий быстрый сервер…"
             launchConnectJob { generation ->
                 connectInternal(
@@ -559,7 +655,7 @@ class TunnelManager @Inject constructor(
         synchronized(jobLock) {
             reapplySettingsJob?.cancel()
             reapplySettingsJob = scope.launch {
-                delay(320L)
+                delay(550L)
                 val current = _connectionState.value
                 val (targetServer, targetMode) = when (current) {
                     is ConnectionState.Connected -> current.server to current.mode
@@ -585,15 +681,23 @@ class TunnelManager @Inject constructor(
     ) {
         if (generation != 0L && !isCurrentGeneration(generation)) {
             Timber.d("Ignoring stale onServiceConnected for cancelled generation #%d", generation)
-            // Only send disconnect if user is actually disconnected/disconnecting;
+            // Only send disconnect if user is actually disconnected/disconnecting/error;
             // NEVER fire ACTION_DISCONNECT if a newer generation is already Connecting/Connected!
             val stateNow = _connectionState.value
-            if (stateNow is ConnectionState.Disconnected || stateNow is ConnectionState.Disconnecting) {
-                sendDisconnectIntent()
+            if (stateNow is ConnectionState.Disconnected ||
+                stateNow is ConnectionState.Disconnecting ||
+                stateNow is ConnectionState.Error
+            ) {
+                sendDisconnectIntent(connectGeneration.get())
             }
             return
         }
-        failedServerIds.clear()
+        synchronized(jobLock) {
+            connectWatchdogJob?.cancel()
+            connectWatchdogJob = null
+        }
+        serviceLaunchInFlight = false
+        failedServerTimestamps.remove(server.id)
         _activeServer.value = server
         _statusBanner.value = null
         val connectedAt = System.currentTimeMillis()
@@ -639,6 +743,18 @@ class TunnelManager @Inject constructor(
             Timber.d("Ignoring stale onServiceDisconnected for older generation #%d", generation)
             return
         }
+        if (generation == 0L && errorMessage == null) {
+            val cur = _connectionState.value
+            if (cur is ConnectionState.Connecting || cur is ConnectionState.Connected) {
+                Timber.d("Ignoring generation-0 silent disconnect while %s", cur::class.simpleName)
+                return
+            }
+        }
+        synchronized(jobLock) {
+            connectWatchdogJob?.cancel()
+            connectWatchdogJob = null
+        }
+        serviceLaunchInFlight = false
         _activeServer.value = null
         settingsDataStore.cacheActiveSessionSync(connected = false)
         _connectionState.value = if (errorMessage != null) {
@@ -678,6 +794,41 @@ class TunnelManager @Inject constructor(
         }
     }
 
+    private fun armConnectWatchdog(generation: Long, timeoutMs: Long) {
+        synchronized(jobLock) {
+            connectWatchdogJob?.cancel()
+            connectWatchdogJob = scope.launch {
+                delay(timeoutMs)
+                val timedOutGen: Long? = synchronized(serviceDispatchLock) {
+                    if (!isCurrentGeneration(generation)) return@synchronized null
+                    if (_connectionState.value !is ConnectionState.Connecting) return@synchronized null
+                    val cancelGen = connectGeneration.incrementAndGet()
+                    synchronized(jobLock) {
+                        activeConnectJob?.cancel()
+                        activeConnectJob = null
+                    }
+                    serviceLaunchInFlight = false
+                    pendingAwgServer = null
+                    _activeServer.value = null
+                    settingsDataStore.cacheActiveSessionSync(connected = false)
+                    val msg = "Превышено время подключения. Попробуйте другой сервер."
+                    _connectionState.value = ConnectionState.Error(msg)
+                    _statusBanner.value = msg
+                    sendDisconnectIntentLocked(cancelGen)
+                    cancelGen
+                }
+                if (timedOutGen != null) {
+                    Timber.w("Connect watchdog timed out for generation #%d after %dms", generation, timeoutMs)
+                    delay(1_200L)
+                    if (isCurrentGeneration(timedOutGen) && isVpnTransportActive()) {
+                        sendDisconnectIntent(timedOutGen)
+                        forceStopBothServices()
+                    }
+                }
+            }
+        }
+    }
+
     private fun launchConnectJob(block: suspend (generation: Long) -> Unit) {
         val now = SystemClock.elapsedRealtime()
         val prevMs = lastConnectRequestMs.getAndSet(now)
@@ -706,17 +857,31 @@ class TunnelManager @Inject constructor(
                 }
             }
         }
+        armConnectWatchdog(generation, OVERALL_CONNECT_WATCHDOG_MS)
     }
 
     private fun failConnect(generation: Long, message: String) {
-        if (!isCurrentGeneration(generation)) return
-        val hadActiveVpn = xrayServiceStarted || awgServiceStarted || activeServiceIsAwg || isVpnTransportActive()
-        _activeServer.value = null
-        settingsDataStore.cacheActiveSessionSync(connected = false)
-        _connectionState.value = ConnectionState.Error(message)
-        _statusBanner.value = message
-        if (hadActiveVpn) {
-            sendDisconnectIntent()
+        synchronized(serviceDispatchLock) {
+            if (!isCurrentGeneration(generation)) return
+            synchronized(jobLock) {
+                connectWatchdogJob?.cancel()
+                connectWatchdogJob = null
+            }
+            val hadActiveVpn = xrayServiceStarted ||
+                awgServiceStarted ||
+                activeServiceIsAwg ||
+                serviceLaunchInFlight ||
+                isVpnTransportActive()
+            serviceLaunchInFlight = false
+            pendingAwgServer = null
+            _activeServer.value = null
+            settingsDataStore.cacheActiveSessionSync(connected = false)
+            _connectionState.value = ConnectionState.Error(message)
+            _statusBanner.value = message
+            if (hadActiveVpn) {
+                val cancelGen = connectGeneration.incrementAndGet()
+                sendDisconnectIntentLocked(cancelGen)
+            }
         }
     }
 
@@ -795,25 +960,44 @@ class TunnelManager @Inject constructor(
 
         val exclusions = buildSet {
             if (isFailover) {
-                synchronized(failedServerIds) { addAll(failedServerIds) }
+                addAll(activeFailedServerIds())
             }
             addAll(extraExclusions)
         }
-        val selection = autoSelectServerUseCase.selectForMode(
-            mode = effectiveMode,
-            allServers = allServers,
-            manualServerId = forceServerId ?: settings.selectedServerId,
-            autoCountryCode = settings.autoCountryCode,
-            excludeServerIds = exclusions,
-            hardExcludedServerNames = settings.nonMoscowExcludedServerNames,
-            customAutoGroup = customGroup,
-            onLatencyMeasured = { id, ms ->
-                subscriptionRepository.updateServerLatency(id, ms)
+        val selectTimeoutMs = if (effectiveMode == SelectionMode.MANUAL) {
+            MANUAL_SELECT_TIMEOUT_MS
+        } else {
+            AUTO_SELECT_TIMEOUT_MS
+        }
+        val measuredLatencies = ConcurrentHashMap<String, Long>()
+        val selection = withTimeoutOrNull(selectTimeoutMs) {
+            autoSelectServerUseCase.selectForMode(
+                mode = effectiveMode,
+                allServers = allServers,
+                manualServerId = forceServerId ?: settings.selectedServerId,
+                autoCountryCode = settings.autoCountryCode,
+                excludeServerIds = exclusions,
+                hardExcludedServerNames = settings.nonMoscowExcludedServerNames,
+                customAutoGroup = customGroup,
+                onLatencyMeasured = { id, ms ->
+                    measuredLatencies[id] = ms
+                }
+            )
+        }
+        if (measuredLatencies.isNotEmpty()) {
+            val batch = HashMap(measuredLatencies)
+            scope.launch {
+                runCatching { subscriptionRepository.updateServerLatenciesBatch(batch) }
             }
-        )
+        }
 
         currentCoroutineContext().ensureActive()
         if (!isCurrentGeneration(generation)) return
+
+        if (selection == null) {
+            failConnect(generation, "Превышено время подбора сервера. Попробуйте ещё раз.")
+            return
+        }
 
         val chosenServer: ServerNode = when (selection) {
             is AutoSelectResult.Selected -> selection.server
@@ -885,15 +1069,23 @@ class TunnelManager @Inject constructor(
         startVpnService(chosenServer, effectiveMode, generation, settings)
     }
 
-    private fun sendDisconnectIntent() {
+    private fun sendDisconnectIntent(cancelGeneration: Long = connectGeneration.get()) {
+        synchronized(serviceDispatchLock) {
+            sendDisconnectIntentLocked(cancelGeneration)
+        }
+    }
+
+    private fun sendDisconnectIntentLocked(cancelGeneration: Long) {
         xrayServiceStarted = false
         awgServiceStarted = false
         activeServiceIsAwg = false
+        serviceLaunchInFlight = false
 
-        // Always signal BOTH VPN services so neither engine can ever remain orphaned after
-        // a process restart, cross-engine switch, or mid-connect cancellation.
+        // Always signal BOTH VPN services with cancelGeneration so neither engine can ever accept
+        // a late-arriving older ACTION_CONNECT or remain orphaned after mid-connect cancellation.
         val xrayIntent = Intent(context, WaveVpnService::class.java).apply {
             action = WaveVpnService.ACTION_DISCONNECT
+            putExtra(WaveVpnService.EXTRA_CANCEL_GENERATION, cancelGeneration)
         }
         runCatching { context.startService(xrayIntent) }
             .onFailure {
@@ -903,6 +1095,7 @@ class TunnelManager @Inject constructor(
 
         val awgIntent = Intent(context, AmneziaWgVpnService::class.java).apply {
             action = AmneziaWgVpnService.ACTION_DISCONNECT
+            putExtra(AmneziaWgVpnService.EXTRA_CANCEL_GENERATION, cancelGeneration)
         }
         runCatching { context.startService(awgIntent) }
             .onFailure {
@@ -912,11 +1105,14 @@ class TunnelManager @Inject constructor(
     }
 
     private fun forceStopBothServices() {
-        xrayServiceStarted = false
-        awgServiceStarted = false
-        activeServiceIsAwg = false
-        runCatching { context.stopService(Intent(context, WaveVpnService::class.java)) }
-        runCatching { context.stopService(Intent(context, AmneziaWgVpnService::class.java)) }
+        synchronized(serviceDispatchLock) {
+            xrayServiceStarted = false
+            awgServiceStarted = false
+            activeServiceIsAwg = false
+            serviceLaunchInFlight = false
+            runCatching { context.stopService(Intent(context, WaveVpnService::class.java)) }
+            runCatching { context.stopService(Intent(context, AmneziaWgVpnService::class.java)) }
+        }
     }
 
     private suspend fun startVpnService(
@@ -931,39 +1127,44 @@ class TunnelManager @Inject constructor(
         val needStopXray = useAwgService && (xrayServiceStarted || (!activeServiceIsAwg && isVpnTransportActive()))
         val needStopAwg = !useAwgService && (awgServiceStarted || activeServiceIsAwg)
         if (needStopXray) {
-            xrayServiceStarted = false
-            runCatching {
-                context.startService(
-                    Intent(context, WaveVpnService::class.java).apply {
-                        action = WaveVpnService.ACTION_DISCONNECT
-                    }
-                )
-            }.onFailure {
-                runCatching { context.stopService(Intent(context, WaveVpnService::class.java)) }
+            synchronized(serviceDispatchLock) {
+                if (!isCurrentGeneration(generation)) return
+                xrayServiceStarted = false
+                runCatching {
+                    context.startService(
+                        Intent(context, WaveVpnService::class.java).apply {
+                            action = WaveVpnService.ACTION_DISCONNECT
+                            putExtra(WaveVpnService.EXTRA_CANCEL_GENERATION, generation)
+                            putExtra(WaveVpnService.EXTRA_SILENT_HANDOFF, true)
+                        }
+                    )
+                }.onFailure {
+                    runCatching { context.stopService(Intent(context, WaveVpnService::class.java)) }
+                }
             }
             delay(220L)
         } else if (needStopAwg) {
-            awgServiceStarted = false
-            runCatching {
-                context.startService(
-                    Intent(context, AmneziaWgVpnService::class.java).apply {
-                        action = AmneziaWgVpnService.ACTION_DISCONNECT
-                    }
-                )
-            }.onFailure {
-                runCatching { context.stopService(Intent(context, AmneziaWgVpnService::class.java)) }
+            synchronized(serviceDispatchLock) {
+                if (!isCurrentGeneration(generation)) return
+                awgServiceStarted = false
+                runCatching {
+                    context.startService(
+                        Intent(context, AmneziaWgVpnService::class.java).apply {
+                            action = AmneziaWgVpnService.ACTION_DISCONNECT
+                            putExtra(AmneziaWgVpnService.EXTRA_CANCEL_GENERATION, generation)
+                            putExtra(AmneziaWgVpnService.EXTRA_SILENT_HANDOFF, true)
+                        }
+                    )
+                }.onFailure {
+                    runCatching { context.stopService(Intent(context, AmneziaWgVpnService::class.java)) }
+                }
             }
             delay(220L)
         }
 
         currentCoroutineContext().ensureActive()
-        if (!isCurrentGeneration(generation)) return
 
-        activeServiceIsAwg = useAwgService
         val intent = if (useAwgService) {
-            awgServiceStarted = true
-            pendingAwgServer = server
-            pendingAwgMode = mode
             Intent(context, AmneziaWgVpnService::class.java).apply {
                 action = AmneziaWgVpnService.ACTION_CONNECT
                 putExtra(AmneziaWgVpnService.EXTRA_SERVER_ID, server.id)
@@ -984,7 +1185,6 @@ class TunnelManager @Inject constructor(
                 putExtra(AmneziaWgVpnService.EXTRA_SHOW_SPEED, settings.showSpeedInNotification)
             }
         } else {
-            xrayServiceStarted = true
             Intent(context, WaveVpnService::class.java).apply {
                 action = WaveVpnService.ACTION_CONNECT
                 putExtra(WaveVpnService.EXTRA_SERVER_ID, server.id)
@@ -998,17 +1198,38 @@ class TunnelManager @Inject constructor(
             }
         }
 
-        if (!isCurrentGeneration(generation)) return
-
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
+        var dispatchError: Throwable? = null
+        val dispatched = synchronized(serviceDispatchLock) {
+            if (!isCurrentGeneration(generation)) return@synchronized false
+            activeServiceIsAwg = useAwgService
+            serviceLaunchInFlight = true
+            if (useAwgService) {
+                awgServiceStarted = true
+                pendingAwgServer = server
+                pendingAwgMode = mode
             } else {
-                context.startService(intent)
+                xrayServiceStarted = true
             }
-        } catch (err: Throwable) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+                true
+            } catch (err: Throwable) {
+                dispatchError = err
+                serviceLaunchInFlight = false
+                if (useAwgService) awgServiceStarted = false else xrayServiceStarted = false
+                false
+            }
+        }
+
+        if (dispatched) {
+            armConnectWatchdog(generation, SERVICE_CONNECT_WATCHDOG_MS)
+        } else if (dispatchError != null) {
+            val err = dispatchError!!
             Timber.e(err, "Failed to start VPN service (awg=%s)", useAwgService)
-            if (useAwgService) awgServiceStarted = false else xrayServiceStarted = false
             onServiceDisconnected(
                 "Не удалось запустить VPN-сервис: ${err.localizedMessage ?: err.javaClass.simpleName}",
                 generation

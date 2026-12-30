@@ -19,6 +19,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import timber.log.Timber
 
 abstract class BaseWaveWidgetProvider(
@@ -31,7 +32,9 @@ abstract class BaseWaveWidgetProvider(
         val appContext = context.applicationContext
         receiverScope.launch {
             try {
-                WaveWidgetUpdater.updateStyleNow(appContext, style)
+                withTimeoutOrNull(8_000L) {
+                    WaveWidgetUpdater.updateStyleNow(appContext, style)
+                }
             } catch (err: Throwable) {
                 Timber.w(err, "Widget onEnabled failed for %s", style.id)
             } finally {
@@ -50,7 +53,9 @@ abstract class BaseWaveWidgetProvider(
         val appContext = context.applicationContext
         receiverScope.launch {
             try {
-                WaveWidgetUpdater.updateStyleNow(appContext, style, appWidgetIds)
+                withTimeoutOrNull(8_000L) {
+                    WaveWidgetUpdater.updateStyleNow(appContext, style, appWidgetIds)
+                }
             } catch (err: Throwable) {
                 Timber.w(err, "Widget onUpdate failed for %s", style.id)
             } finally {
@@ -70,7 +75,9 @@ abstract class BaseWaveWidgetProvider(
         val appContext = context.applicationContext
         receiverScope.launch {
             try {
-                WaveWidgetUpdater.updateStyleNow(appContext, style, intArrayOf(appWidgetId))
+                withTimeoutOrNull(8_000L) {
+                    WaveWidgetUpdater.updateStyleNow(appContext, style, intArrayOf(appWidgetId))
+                }
             } catch (err: Throwable) {
                 Timber.w(err, "Widget resize update failed for %s", style.id)
             } finally {
@@ -126,12 +133,12 @@ class WaveWidgetActionReceiver : BroadcastReceiver() {
                 val pending = goAsync()
                 when (tunnelManager.connectionState.value) {
                     is ConnectionState.Connected,
-                    is ConnectionState.Connecting -> {
+                    is ConnectionState.Connecting,
+                    is ConnectionState.Disconnecting -> {
                         tunnelManager.disconnect()
                         refreshWidgetsAsync(appContext, pending)
                     }
                     is ConnectionState.Disconnected,
-                    is ConnectionState.Disconnecting,
                     is ConnectionState.Error -> {
                         if (VpnService.prepare(appContext) == null) {
                             startSilentWidgetService(
@@ -228,7 +235,9 @@ class WaveWidgetActionReceiver : BroadcastReceiver() {
     private fun refreshWidgetsAsync(context: Context, pending: PendingResult) {
         actionScope.launch {
             try {
-                WaveWidgetUpdater.updateAllNow(context)
+                withTimeoutOrNull(8_000L) {
+                    WaveWidgetUpdater.updateAllNow(context)
+                }
             } catch (err: Throwable) {
                 Timber.w(err, "Immediate widget refresh after action failed")
             } finally {

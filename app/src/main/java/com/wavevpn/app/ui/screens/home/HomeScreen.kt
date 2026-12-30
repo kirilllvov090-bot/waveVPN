@@ -179,7 +179,10 @@ fun HomeScreen(
     val handleConnectClick = remember(viewModel) {
         {
             val state = latestConnectionState
-            if (state is ConnectionState.Connected || state is ConnectionState.Connecting) {
+            if (state is ConnectionState.Connected ||
+                state is ConnectionState.Connecting ||
+                state is ConnectionState.Disconnecting
+            ) {
                 viewModel.onConnectButtonClicked()
             } else {
                 latestExecuteWithVpnPermissions { viewModel.onConnectButtonClicked() }

@@ -257,6 +257,18 @@ interface ServerDao {
     @Query("UPDATE servers SET latencyMs = :latencyMs, lastTestedAt = :testedAt WHERE id = :serverId")
     suspend fun updateLatency(serverId: String, latencyMs: Long, testedAt: Long)
 
+    /**
+     * Updates multiple server latencies inside ONE SQLite transaction so Room Flow observers
+     * emit once per batch rather than firing 50+ times during auto-select or ping-all sweeps.
+     */
+    @Transaction
+    suspend fun updateLatenciesBatch(updates: Map<String, Long>, testedAt: Long) {
+        if (updates.isEmpty()) return
+        for ((serverId, latencyMs) in updates) {
+            updateLatency(serverId, latencyMs, testedAt)
+        }
+    }
+
     @Query("UPDATE servers SET isFavorite = :isFavorite WHERE id = :serverId")
     suspend fun updateFavorite(serverId: String, isFavorite: Boolean)
 

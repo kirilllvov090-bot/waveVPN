@@ -11,16 +11,19 @@ import com.wavevpn.app.domain.model.ServerNode
 import com.wavevpn.app.domain.model.VpnProtocol
 import com.wavevpn.app.domain.usecase.ServerPinger
 import dagger.hilt.android.qualifiers.ApplicationContext
+import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -44,6 +47,7 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -71,6 +75,7 @@ class XrayCoreWrapper @Inject constructor(
 
     private val tunnelMutex = Mutex()
     private val hevNativeLock = Any()
+    private val sessionToken = AtomicLong(0L)
 
     @Volatile
     private var contextRef: Context = appContext
@@ -218,11 +223,13 @@ class XrayCoreWrapper @Inject constructor(
         onError: (String) -> Unit = {}
     ): Result<String> = withContext(Dispatchers.IO) {
         tunnelMutex.withLock {
+            val myToken = sessionToken.incrementAndGet()
             startTunnelLocked(
                 jsonConfig = jsonConfig,
-                fd = fd,
                 socksPort = socksPort,
                 enableIpv6 = enableIpv6,
+                myToken = myToken,
+                openTunFd = { fd },
                 onError = onError
             )
         }
@@ -233,18 +240,58 @@ class XrayCoreWrapper @Inject constructor(
         settings: AppSettings,
         tunFd: Int,
         onError: (String) -> Unit = {}
+    ): Result<String> = startCoreInternal(
+        server = server,
+        settings = settings,
+        onError = onError,
+        openTunFd = { tunFd }
+    )
+
+    /**
+     * Starts Xray-core and verifies its local SOCKS5 listener is ready BEFORE calling [openTun].
+     * This guarantees that slow DNS, a failing/hung Xray start, or user cancellation during
+     * connecting NEVER creates an active Android VPN TUN interface in the first place.
+     */
+    suspend fun startCoreWithDeferredTun(
+        server: ServerNode,
+        settings: AppSettings,
+        onError: (String) -> Unit = {},
+        openTun: () -> ParcelFileDescriptor?
+    ): Result<String> = startCoreInternal(
+        server = server,
+        settings = settings,
+        onError = onError,
+        openTunFd = { openTun()?.fd ?: -1 }
+    )
+
+    private suspend fun startCoreInternal(
+        server: ServerNode,
+        settings: AppSettings,
+        onError: (String) -> Unit,
+        openTunFd: () -> Int
     ): Result<String> = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
-        // Resolve system DNS and server host IPs BEFORE acquiring tunnelMutex so slow mobile DNS
-        // never blocks stopTunnel() or subsequent server switches
+        // Resolve system DNS and server host IPs BEFORE acquiring tunnelMutex and with a strict
+        // cancellable timeout so slow/dead mobile DNS never hangs connect or blocks Cancel.
         val systemDns = AndroidNetworkResolver.getSystemDnsServers(contextRef, settings.ipv6Enabled)
-        val preResolvedHosts = resolveServerHostsMap(server, settings)
+        val preResolvedHosts = when (
+            val dnsRes = NativeBlockingGuard.runCancellable(timeoutMs = 4_500L) {
+                resolveServerHostsMap(server, settings)
+            }
+        ) {
+            is BlockingCallResult.Success -> dnsRes.value
+            else -> emptyMap()
+        }
         currentCoroutineContext().ensureActive()
 
         tunnelMutex.withLock {
             currentCoroutineContext().ensureActive()
-            stopTunnelLocked()
+            val myToken = sessionToken.incrementAndGet()
+            stopTunnelLocked(invalidateSession = false)
             currentCoroutineContext().ensureActive()
+            if (sessionToken.get() != myToken) {
+                throw CancellationException("Xray start superseded before launch")
+            }
 
             var socksPort = allocateFreeLocalPort(preferredPort = XrayConfigGenerator.LOCAL_SOCKS_PORT)
             var jsonConfig = buildXrayConfig(
@@ -256,9 +303,10 @@ class XrayCoreWrapper @Inject constructor(
             )
             var result = startTunnelLocked(
                 jsonConfig = jsonConfig,
-                fd = tunFd,
                 socksPort = socksPort,
                 enableIpv6 = settings.ipv6Enabled,
+                myToken = myToken,
+                openTunFd = openTunFd,
                 onError = {}
             )
 
@@ -266,8 +314,11 @@ class XrayCoreWrapper @Inject constructor(
             val firstErr = result.exceptionOrNull()?.message.orEmpty()
             if (result.isFailure && firstErr.contains("address already in use", ignoreCase = true)) {
                 currentCoroutineContext().ensureActive()
+                if (sessionToken.get() != myToken) {
+                    throw CancellationException("Xray start superseded before port retry")
+                }
                 Log.w(TAG, "Port $socksPort busy on startCore; retrying with ephemeral port")
-                stopTunnelLocked()
+                stopTunnelLocked(invalidateSession = false)
                 currentCoroutineContext().ensureActive()
                 socksPort = allocateFreeLocalPort(preferredPort = -1)
                 jsonConfig = buildXrayConfig(
@@ -279,9 +330,10 @@ class XrayCoreWrapper @Inject constructor(
                 )
                 result = startTunnelLocked(
                     jsonConfig = jsonConfig,
-                    fd = tunFd,
                     socksPort = socksPort,
                     enableIpv6 = settings.ipv6Enabled,
+                    myToken = myToken,
+                    openTunFd = openTunFd,
                     onError = onError
                 )
             } else if (result.isFailure) {
@@ -294,15 +346,19 @@ class XrayCoreWrapper @Inject constructor(
 
     private suspend fun startTunnelLocked(
         jsonConfig: String,
-        fd: Int,
         socksPort: Int,
         enableIpv6: Boolean,
+        myToken: Long,
+        openTunFd: () -> Int,
         onError: (String) -> Unit
     ): Result<String> {
         return try {
             currentCoroutineContext().ensureActive()
-            stopTunnelLocked()
+            stopTunnelLocked(invalidateSession = false)
             currentCoroutineContext().ensureActive()
+            if (sessionToken.get() != myToken) {
+                throw CancellationException("Xray start invalidated")
+            }
 
             val workDir = File(contextRef.filesDir, "xray").apply { mkdirs() }
             File(workDir, "active_config.json").writeText(jsonConfig)
@@ -316,7 +372,6 @@ class XrayCoreWrapper @Inject constructor(
             }
 
             // Register socket protector with libXray before starting core
-            // (hev-socks5-tunnel owns the Android TUN fd and forwards packets to 127.0.0.1:$socksPort)
             ensureNativeTouched()
             LibXray.registerDialerController(dialerController)
             LibXray.registerListenerController(dialerController)
@@ -326,7 +381,34 @@ class XrayCoreWrapper @Inject constructor(
                 workDir.absolutePath,
                 jsonConfig
             )
-            val rawResponse = LibXray.runXrayFromJSON(runRequestBase64)
+            val runResult = NativeBlockingGuard.runCancellable(
+                timeoutMs = 7_500L,
+                onAbandonedSuccess = {
+                    // If LibXray finished AFTER user cancelled or timed out, tear it down immediately
+                    if (sessionToken.get() != myToken) {
+                        NativeBlockingGuard.runTeardownWithTimeout(800L) {
+                            LibXray.stopXray()
+                        }
+                    }
+                }
+            ) {
+                LibXray.runXrayFromJSON(runRequestBase64)
+            }
+
+            val rawResponse = when (runResult) {
+                is BlockingCallResult.Success -> runResult.value
+                is BlockingCallResult.Failure -> throw runResult.error
+                BlockingCallResult.TimedOut -> {
+                    val errMsg = "Превышено время запуска ядра Xray-core"
+                    onError(errMsg)
+                    throw IllegalStateException(errMsg)
+                }
+            }
+
+            if (sessionToken.get() != myToken) {
+                throw CancellationException("Xray start cancelled during runXrayFromJSON")
+            }
+
             val response = decodeCallResponse(rawResponse)
             Log.d(
                 TAG,
@@ -342,33 +424,76 @@ class XrayCoreWrapper @Inject constructor(
             isXrayRunning = true
             activeSocksPort = socksPort
 
-            // Wait for local SOCKS5 inbound (127.0.0.1:$socksPort) to start listening (4s headroom for low-end devices)
-            val socksReady = waitForLocalPort(socksPort, timeoutMs = 4000L)
+            // Wait for local SOCKS5 inbound (127.0.0.1:$socksPort) to start listening BEFORE opening TUN
+            val socksReady = waitForLocalPort(socksPort, timeoutMs = 4_000L)
             currentCoroutineContext().ensureActive()
-            if (!socksReady && !LibXray.getXrayState()) {
+            if (sessionToken.get() != myToken) {
+                throw CancellationException("Xray start cancelled while waiting for SOCKS5 port")
+            }
+            if (!socksReady && !runCatching { LibXray.getXrayState() }.getOrDefault(false)) {
                 val errMsg = "Локальный SOCKS5-прокси Xray не запустился"
-                stopTunnelLocked()
+                stopTunnelLocked(invalidateSession = false)
                 onError(errMsg)
                 throw IllegalStateException(errMsg)
             }
 
-            // Guard native hev-socks5-tunnel startup with hevNativeLock so stats/stop never race it
+            // ONLY NOW open Android TUN interface (after Xray SOCKS5 is confirmed listening!)
+            val tunFd = openTunFd()
+            if (tunFd < 0) {
+                stopTunnelLocked(invalidateSession = false)
+                if (sessionToken.get() != myToken) {
+                    throw CancellationException("Xray start cancelled before TUN establish")
+                }
+                val errMsg = "Не удалось создать TUN-интерфейс. Проверьте VPN-разрешение."
+                onError(errMsg)
+                throw IllegalStateException(errMsg)
+            }
+
             currentCoroutineContext().ensureActive()
-            synchronized(hevNativeLock) {
-                TProxyService.TProxyStartService(hevConfigFile.absolutePath, fd)
-                isHevTunnelRunning = true
+            if (sessionToken.get() != myToken) {
+                throw CancellationException("Xray start cancelled right after TUN establish")
+            }
+
+            // Start native hev-socks5-tunnel with bounded cancellable wrapper
+            val hevStart = NativeBlockingGuard.runCancellable(
+                timeoutMs = 3_500L,
+                onAbandonedSuccess = {
+                    if (sessionToken.get() != myToken) {
+                        NativeBlockingGuard.runTeardownWithTimeout(800L) {
+                            TProxyService.TProxyStopService()
+                        }
+                    }
+                }
+            ) {
+                synchronized(hevNativeLock) {
+                    TProxyService.TProxyStartService(hevConfigFile.absolutePath, tunFd)
+                    isHevTunnelRunning = true
+                }
+            }
+            when (hevStart) {
+                is BlockingCallResult.Success -> Unit
+                is BlockingCallResult.Failure -> throw hevStart.error
+                BlockingCallResult.TimedOut -> {
+                    val errMsg = "Превышено время запуска TUN-моста"
+                    onError(errMsg)
+                    throw IllegalStateException(errMsg)
+                }
+            }
+
+            if (sessionToken.get() != myToken) {
+                throw CancellationException("Xray start cancelled after hev tunnel start")
             }
 
             Result.success("Xray-core ${getVersion()}")
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
-                stopTunnelLocked()
+                stopTunnelLocked(invalidateSession = false)
             }
             throw ce
         } catch (err: Throwable) {
             Log.e(TAG, "startTunnel failed: ${err.message}", err)
             withContext(NonCancellable) {
-                stopTunnelLocked()
+                stopTunnelLocked(invalidateSession = false)
             }
             onError(err.localizedMessage ?: "Ошибка запуска VPN-ядра")
             Result.failure(err)
@@ -376,33 +501,68 @@ class XrayCoreWrapper @Inject constructor(
     }
 
     suspend fun stopTunnel() = withContext(Dispatchers.IO + NonCancellable) {
+        sessionToken.incrementAndGet()
         tunnelMutex.withLock {
-            stopTunnelLocked()
+            stopTunnelLocked(invalidateSession = false)
         }
     }
 
-    private suspend fun stopTunnelLocked() {
+    /**
+     * Emergency NON-MUTEX teardown used when Cancel/Disconnect times out waiting for a stuck
+     * `startCoreWithDeferredTun()` holding `tunnelMutex`. Invalidates any in-flight start token
+     * and stops both `hev-socks5-tunnel` and `LibXray` with strict bounded timeouts.
+     */
+    fun forceStopTunnelNow() {
+        sessionToken.incrementAndGet()
+        val hadHev = isHevTunnelRunning
+        isHevTunnelRunning = false
+        activeSocksPort = 0
+        if (hadHev) {
+            NativeBlockingGuard.runTeardownWithTimeout(700L) {
+                TProxyService.TProxyStopService()
+            }
+        }
+        val hadXray = isXrayRunning
+        isXrayRunning = false
+        if (nativeTouched && (hadXray || runCatching { LibXray.getXrayState() }.getOrDefault(false))) {
+            NativeBlockingGuard.runTeardownWithTimeout(700L) {
+                LibXray.stopXray()
+            }
+        }
+    }
+
+    private suspend fun stopTunnelLocked(invalidateSession: Boolean = true) {
+        if (invalidateSession) {
+            sessionToken.incrementAndGet()
+        }
         val prevPort = activeSocksPort
-        synchronized(hevNativeLock) {
-            if (isHevTunnelRunning) {
-                isHevTunnelRunning = false
-                runCatching { TProxyService.TProxyStopService() }
-                    .onFailure { Timber.w(it, "TProxyStopService error") }
+        val hadHev = isHevTunnelRunning
+        isHevTunnelRunning = false
+        if (hadHev) {
+            NativeBlockingGuard.runTeardownWithTimeout(900L) {
+                synchronized(hevNativeLock) {
+                    runCatching { TProxyService.TProxyStopService() }
+                        .onFailure { Timber.w(it, "TProxyStopService error") }
+                }
             }
         }
         if (nativeTouched && (isXrayRunning || runCatching { LibXray.getXrayState() }.getOrDefault(false))) {
-            runCatching {
-                val raw = LibXray.stopXray()
-                val resp = decodeCallResponse(raw)
-                Log.d(TAG, "stopXray: success=${resp?.success} error=${resp?.error}")
-            }.onFailure { Timber.w(it, "LibXray.stopXray error") }
+            isXrayRunning = false
+            NativeBlockingGuard.runTeardownWithTimeout(900L) {
+                runCatching {
+                    val raw = LibXray.stopXray()
+                    val resp = decodeCallResponse(raw)
+                    Log.d(TAG, "stopXray: success=${resp?.success} error=${resp?.error}")
+                }.onFailure { Timber.w(it, "LibXray.stopXray error") }
+            }
+        } else {
             isXrayRunning = false
         }
         activeSocksPort = 0
 
         // Give Go runtime a short window to close listening sockets cleanly before any immediate restart
         if (prevPort > 0) {
-            val deadline = SystemClock.elapsedRealtime() + 650L
+            val deadline = SystemClock.elapsedRealtime() + 500L
             while (SystemClock.elapsedRealtime() < deadline) {
                 val xrayStillUp = if (nativeTouched) {
                     runCatching { LibXray.getXrayState() }.getOrDefault(false)
@@ -456,6 +616,75 @@ class XrayCoreWrapper @Inject constructor(
         }
         return null
     }
+
+    /**
+     * Fast non-blocking health check verifying both native Xray-core and hev-socks5-tunnel are still alive.
+     */
+    fun isCoreHealthy(): Boolean {
+        if (!isXrayRunning || !isHevTunnelRunning || activeSocksPort <= 0) return false
+        if (!nativeTouched) return true
+        return runCatching { LibXray.getXrayState() }.getOrDefault(false)
+    }
+
+    /**
+     * Probes real end-to-end internet connectivity THROUGH the active local Xray SOCKS5h inbound
+     * (`127.0.0.1:<activeSocksPort>`). Works for all Xray server types including composite JSON profiles.
+     */
+    suspend fun probeActiveTunnelMs(
+        baseClient: OkHttpClient,
+        timeoutMs: Long = 3_800L
+    ): Long? = withContext(Dispatchers.IO) {
+        val port = activeSocksPort
+        if (port <= 0 || !isCoreHealthy()) return@withContext null
+        val probeClient = baseClient.newBuilder()
+            .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.SECONDS))
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+            .connectTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs + 400L, TimeUnit.MILLISECONDS)
+            .proxy(java.net.Proxy.NO_PROXY)
+            .dns(Socks5hPlaceholderDns)
+            .socketFactory(Socks5hSocketFactory(socksPort = port))
+            .build()
+
+        val urls = listOf(
+            RealDelayPinger.FAST_HTTP_204_PRIMARY,
+            RealDelayPinger.FAST_HTTP_204_FALLBACK
+        )
+        for (url in urls) {
+            currentCoroutineContext().ensureActive()
+            val measured = probeSingleUrlViaClient(probeClient, url)
+            if (measured != null) return@withContext measured
+        }
+        null
+    }
+
+    private suspend fun probeSingleUrlViaClient(client: OkHttpClient, url: String): Long? =
+        suspendCancellableCoroutine { cont ->
+            val start = SystemClock.elapsedRealtime()
+            val request = Request.Builder()
+                .url(url)
+                .header("Connection", "close")
+                .head()
+                .build()
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                    if (cont.isActive) cont.resume(null)
+                }
+
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    response.use { resp ->
+                        val ok = resp.code in 200..399
+                        if (cont.isActive) {
+                            cont.resume(if (ok) (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L) else null)
+                        }
+                    }
+                }
+            })
+        }
 
     /**
      * Native Xray real-delay measurement using `LibXray.ping()` with mobile-resilient optimizations:
@@ -568,13 +797,14 @@ class XrayCoreWrapper @Inject constructor(
             }
         }
 
-    private fun executeLibXrayPing(
+    private suspend fun executeLibXrayPing(
         workDir: File,
         configFile: File,
         url: String,
         timeoutSec: Int,
         maxValidMs: Long
     ): Long? {
+        currentCoroutineContext().ensureActive()
         val pingPayload = buildJsonObject {
             put("datDir", workDir.absolutePath)
             put("configPath", configFile.absolutePath)
@@ -583,7 +813,15 @@ class XrayCoreWrapper @Inject constructor(
             put("proxy", "")
         }.toString()
         val base64Req = Base64.getEncoder().encodeToString(pingPayload.toByteArray(StandardCharsets.UTF_8))
-        val rawResp = LibXray.ping(base64Req)
+        val callTimeoutMs = ((timeoutSec + 2) * 1000L).coerceIn(3_000L, 10_000L)
+        val rawResp = when (
+            val result = NativeBlockingGuard.runCancellable(timeoutMs = callTimeoutMs) {
+                LibXray.ping(base64Req)
+            }
+        ) {
+            is BlockingCallResult.Success -> result.value
+            else -> null
+        } ?: return null
         val resp = decodeCallResponse(rawResp)
         if (resp?.success == true) {
             return resp.dataLong?.takeIf { it in 1L..maxValidMs }
@@ -764,33 +1002,57 @@ class RealDelayPinger @Inject constructor(
 
     /**
      * Resolves all IP addresses via Android's active physical network (`netd`) and attempts TCP connect
-     * on up to 2 addresses (IPv4 first, then secondary IPv4 or IPv6 NAT64 fallback).
+     * on up to 2 addresses (IPv4 first, then secondary IPv4 or IPv6 NAT64 fallback), immediately
+     * closing the socket if the coroutine is cancelled.
      */
-    private fun connectTcpBestAddress(
+    private suspend fun connectTcpBestAddress(
         host: String,
         port: Int,
         preferIpv6: Boolean,
         isCellular: Boolean
     ): Long? {
-        val addresses = AndroidNetworkResolver.resolveAllAddresses(context, host, preferIpv6)
-            .take(2)
+        currentCoroutineContext().ensureActive()
+        val addresses = when (
+            val res = NativeBlockingGuard.runCancellable(timeoutMs = 2_600L) {
+                AndroidNetworkResolver.resolveAllAddresses(context, host, preferIpv6).take(2)
+            }
+        ) {
+            is BlockingCallResult.Success -> res.value
+            else -> emptyList()
+        }
         if (addresses.isEmpty()) return null
 
         val primaryTimeout = if (isCellular) CELLULAR_TCP_TIMEOUT_MS else WIFI_TCP_TIMEOUT_MS
         val fallbackTimeout = if (isCellular) 2400 else 1800
 
         for ((index, addr) in addresses.withIndex()) {
+            currentCoroutineContext().ensureActive()
             val timeoutMs = if (index == 0) primaryTimeout else fallbackTimeout
-            val start = SystemClock.elapsedRealtime()
-            val measured = runCatching {
-                AndroidNetworkResolver.createPhysicalSocket(context).use { socket ->
-                    socket.connect(InetSocketAddress(addr, port), timeoutMs)
-                    (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
-                }
-            }.getOrNull()
+            val measured = connectSingleSocketCancellable(addr, port, timeoutMs)
             if (measured != null) return measured
         }
         return null
+    }
+
+    private suspend fun connectSingleSocketCancellable(
+        addr: InetAddress,
+        port: Int,
+        timeoutMs: Int
+    ): Long? = suspendCancellableCoroutine { cont ->
+        val socket = AndroidNetworkResolver.createPhysicalSocket(context)
+        cont.invokeOnCancellation {
+            runCatching { socket.close() }
+        }
+        val started = runCatching {
+            val start = SystemClock.elapsedRealtime()
+            socket.use { s ->
+                s.connect(InetSocketAddress(addr, port), timeoutMs)
+                (SystemClock.elapsedRealtime() - start).coerceAtLeast(1L)
+            }
+        }.getOrNull()
+        if (cont.isActive) {
+            cont.resume(started)
+        }
     }
 
     private fun hasValidEndpointAndCredentials(server: ServerNode): Boolean {

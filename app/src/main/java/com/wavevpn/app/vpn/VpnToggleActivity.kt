@@ -51,13 +51,13 @@ class VpnToggleActivity : ComponentActivity() {
     private fun handleSilentToggle() {
         when (tunnelManager.connectionState.value) {
             is ConnectionState.Connected,
-            is ConnectionState.Connecting -> {
+            is ConnectionState.Connecting,
+            is ConnectionState.Disconnecting -> {
                 tunnelManager.disconnect()
                 showBriefToast(getString(R.string.toast_vpn_disconnected))
                 finishSilently()
             }
             is ConnectionState.Disconnected,
-            is ConnectionState.Disconnecting,
             is ConnectionState.Error -> {
                 val prepareIntent = tunnelManager.prepareVpnIntent()
                 if (prepareIntent == null) {

@@ -29,6 +29,8 @@ import java.util.concurrent.ConcurrentHashMap
 object AndroidNetworkResolver {
 
     private const val DNS_CACHE_TTL_MS = 60_000L
+    private const val DNS_RESOLVE_TIMEOUT_MS = 2_400L
+    private const val RAW_XRAY_PRE_RESOLVE_BUDGET_MS = 4_000L
 
     private val lenientJson = Json {
         ignoreUnknownKeys = true
@@ -129,11 +131,13 @@ object AndroidNetworkResolver {
     /**
      * Resolves all IP addresses for [host] via Android's active physical network DNS (`netd`),
      * preferring IPv4 when [preferIpv6] is false while keeping IPv6 fallbacks for NAT64 cellular.
+     * Strictly time-bounded via [NativeBlockingGuard] so dead DNS never hangs a VPN connection.
      */
     fun resolveAllAddresses(
         context: Context,
         host: String,
-        preferIpv6: Boolean = false
+        preferIpv6: Boolean = false,
+        timeoutMs: Long = DNS_RESOLVE_TIMEOUT_MS
     ): List<InetAddress> {
         val clean = host.trim().removePrefix("[").removeSuffix("]")
         if (clean.isEmpty()) return emptyList()
@@ -159,10 +163,12 @@ object AndroidNetworkResolver {
         ) {
             cached.addresses
         } else {
-            val resolved = runCatching {
-                network?.getAllByName(clean)?.toList()
-            }.getOrNull()?.takeIf { it.isNotEmpty() }
-                ?: runCatching { InetAddress.getAllByName(clean).toList() }.getOrDefault(emptyList())
+            val resolved = NativeBlockingGuard.runSyncWithTimeout(timeoutMs) {
+                runCatching {
+                    network?.getAllByName(clean)?.toList()
+                }.getOrNull()?.takeIf { it.isNotEmpty() }
+                    ?: runCatching { InetAddress.getAllByName(clean).toList() }.getOrDefault(emptyList())
+            }.orEmpty()
 
             val valid = resolved.filter { addr ->
                 val ip = addr.hostAddress.orEmpty()
@@ -187,12 +193,13 @@ object AndroidNetworkResolver {
     fun resolvePreferredIp(
         context: Context,
         host: String,
-        preferIpv6: Boolean = false
+        preferIpv6: Boolean = false,
+        timeoutMs: Long = DNS_RESOLVE_TIMEOUT_MS
     ): String? {
         val clean = host.trim().removePrefix("[").removeSuffix("]")
         if (clean.isEmpty()) return null
         if (isIpLiteral(clean)) return clean
-        return resolveAllAddresses(context, clean, preferIpv6)
+        return resolveAllAddresses(context, clean, preferIpv6, timeoutMs)
             .firstOrNull()
             ?.hostAddress
             ?.substringBefore('%')
@@ -201,6 +208,7 @@ object AndroidNetworkResolver {
     /**
      * Pre-resolves domain names found inside a composite raw Xray JSON config (outbounds)
      * so Xray's `dns.hosts` has immediate local IP mappings on mobile networks where `1.1.1.1` is blocked.
+     * Enforces an overall time budget so many unreachable domains cannot stall VPN connection.
      */
     fun preResolveRawXrayHosts(
         context: Context,
@@ -211,8 +219,16 @@ object AndroidNetworkResolver {
         val hosts = extractOutboundHostsFromRawJson(rawJson).take(maxHosts)
         if (hosts.isEmpty()) return emptyMap()
         val resolved = LinkedHashMap<String, String>(hosts.size)
+        val deadline = SystemClock.elapsedRealtime() + RAW_XRAY_PRE_RESOLVE_BUDGET_MS
         for (host in hosts) {
-            val ip = resolvePreferredIp(context, host, preferIpv6)
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 200L) break
+            val ip = resolvePreferredIp(
+                context = context,
+                host = host,
+                preferIpv6 = preferIpv6,
+                timeoutMs = minOf(remaining, 1_500L)
+            )
             if (!ip.isNullOrBlank()) {
                 resolved[host] = ip
             }

@@ -21,6 +21,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.StringReader
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -296,6 +297,7 @@ class AmneziaWgCoreWrapper @Inject constructor(
 
     private val tunnelMutex = Mutex()
     private val handleLock = Any()
+    private val sessionToken = AtomicLong(0L)
 
     @Volatile
     private var currentHandle: Int = -1
@@ -390,8 +392,12 @@ class AmneziaWgCoreWrapper @Inject constructor(
             var fdOwnedByGo = false
             try {
                 currentCoroutineContext().ensureActive()
-                stopTunnelLocked()
+                val myToken = sessionToken.incrementAndGet()
+                stopTunnelLocked(invalidateSession = false)
                 currentCoroutineContext().ensureActive()
+                if (sessionToken.get() != myToken) {
+                    throw CancellationException("AmneziaWG start superseded before awgTurnOn")
+                }
 
                 if (!ensureNativeLoaded()) {
                     throw IllegalStateException("Не удалось загрузить нативную библиотеку AmneziaWG (libam-go.so)")
@@ -401,27 +407,66 @@ class AmneziaWgCoreWrapper @Inject constructor(
                 val uapiDir = appContext.dataDir.apply { mkdirs() }
                 Log.d(TAG, "Starting AmneziaWG tunnel (fd=$detachedTunFd, uapi=${uapiDir.absolutePath})")
 
-                val handle = synchronized(handleLock) {
+                // NEVER hold handleLock across blocking GoBackend.awgTurnOn() so forceTurnOffNow()
+                // can never deadlock if awgTurnOn stalls. If cancelled/timed out, late handles auto-close!
+                val turnOnResult = NativeBlockingGuard.runCancellable(
+                    timeoutMs = 8_000L,
+                    onAbandonedSuccess = { lateHandle ->
+                        if (lateHandle >= 0) {
+                            Log.w(TAG, "Closing late AmneziaWG handle=$lateHandle after cancel/timeout")
+                            NativeBlockingGuard.runTeardownWithTimeout(1_000L) {
+                                GoBackend.awgTurnOff(lateHandle)
+                            }
+                        } else if (detachedTunFd >= 0) {
+                            runCatching { ParcelFileDescriptor.adoptFd(detachedTunFd).close() }
+                        }
+                    }
+                ) {
                     GoBackend.awgTurnOn(
                         INTERFACE_NAME,
                         detachedTunFd,
                         awgQuickConfig,
                         uapiDir.absolutePath
-                    ).also { h ->
-                        if (h >= 0) {
-                            fdOwnedByGo = true
-                            currentHandle = h
-                        }
+                    )
+                }
+
+                val handle = when (turnOnResult) {
+                    is BlockingCallResult.Success -> turnOnResult.value
+                    is BlockingCallResult.Failure -> throw turnOnResult.error
+                    BlockingCallResult.TimedOut -> {
+                        // Go may still hold detachedTunFd; avoid double-closing an fd in use by native thread
+                        fdOwnedByGo = true
+                        throw IllegalStateException("Превышено время запуска AmneziaWG")
                     }
                 }
+
                 if (handle < 0) {
                     throw IllegalStateException("AmneziaWG awgTurnOn вернул ошибку (код $handle)")
+                }
+                fdOwnedByGo = true
+
+                val accepted = synchronized(handleLock) {
+                    if (sessionToken.get() == myToken) {
+                        currentHandle = handle
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!accepted) {
+                    NativeBlockingGuard.runTeardownWithTimeout(1_000L) {
+                        GoBackend.awgTurnOff(handle)
+                    }
+                    throw CancellationException("AmneziaWG start cancelled during awgTurnOn")
                 }
 
                 // Protect underlying UDP sockets immediately (and re-verify briefly in case Go binds lazily)
                 protectActiveSocketsLocked(handle, protectSocket)
-                delay(180L)
+                delay(160L)
                 currentCoroutineContext().ensureActive()
+                if (sessionToken.get() != myToken) {
+                    throw CancellationException("AmneziaWG start cancelled after awgTurnOn")
+                }
                 protectActiveSocketsLocked(handle, protectSocket)
 
                 Result.success("AmneziaWG ${getVersion()}")
@@ -430,7 +475,7 @@ class AmneziaWgCoreWrapper @Inject constructor(
                     if (!fdOwnedByGo && detachedTunFd >= 0) {
                         runCatching { ParcelFileDescriptor.adoptFd(detachedTunFd).close() }
                     }
-                    stopTunnelLocked()
+                    stopTunnelLocked(invalidateSession = false)
                 }
                 throw ce
             } catch (err: Throwable) {
@@ -439,7 +484,7 @@ class AmneziaWgCoreWrapper @Inject constructor(
                     if (!fdOwnedByGo && detachedTunFd >= 0) {
                         runCatching { ParcelFileDescriptor.adoptFd(detachedTunFd).close() }
                     }
-                    stopTunnelLocked()
+                    stopTunnelLocked(invalidateSession = false)
                 }
                 Result.failure(err)
             }
@@ -476,35 +521,40 @@ class AmneziaWgCoreWrapper @Inject constructor(
         }
     }
 
-    suspend fun stopTunnel() = withContext(Dispatchers.IO + NonCancellable) {
+    suspend fun stopTunnel(): Boolean = withContext(Dispatchers.IO + NonCancellable) {
+        sessionToken.incrementAndGet()
         tunnelMutex.withLock {
-            stopTunnelLocked()
+            stopTunnelLocked(invalidateSession = false)
         }
     }
 
     /**
      * Emergency non-mutex teardown used when disconnect times out waiting for a stuck startTunnel().
+     * Returns `true` if teardown finished cleanly within timeout, `false` if native Go hung.
      */
-    fun forceTurnOffNow() {
-        stopTunnelLocked()
-    }
+    fun forceTurnOffNow(): Boolean = stopTunnelLocked(invalidateSession = true)
 
-    private fun stopTunnelLocked() {
+    private fun stopTunnelLocked(invalidateSession: Boolean = true): Boolean {
+        if (invalidateSession) {
+            sessionToken.incrementAndGet()
+        }
         val handle = synchronized(handleLock) {
             val h = currentHandle
             currentHandle = -1
             h
         }
         if (handle >= 0) {
-            try {
-                synchronized(handleLock) {
+            val completed = NativeBlockingGuard.runTeardownWithTimeout(1_000L) {
+                try {
                     GoBackend.awgTurnOff(handle)
+                    Log.d(TAG, "Stopped AmneziaWG tunnel (handle=$handle)")
+                } catch (err: Throwable) {
+                    Timber.w(err, "GoBackend.awgTurnOff failed")
                 }
-                Log.d(TAG, "Stopped AmneziaWG tunnel (handle=$handle)")
-            } catch (err: Throwable) {
-                Timber.w(err, "GoBackend.awgTurnOff failed")
             }
+            return completed
         }
+        return true
     }
 
     /**

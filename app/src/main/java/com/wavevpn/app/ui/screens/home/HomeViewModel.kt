@@ -16,6 +16,7 @@ import com.wavevpn.app.domain.usecase.AutoSelectServerUseCase
 import com.wavevpn.app.vpn.TunnelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -24,7 +25,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 
 data class CountryAutoStat(
@@ -186,6 +189,7 @@ class HomeViewModel @Inject constructor(
             mode = settings.selectionMode,
             selectedServerId = settings.selectedServerId,
             autoCountryCode = settings.autoCountryCode,
+            selectedCustomAutoId = settings.selectedCustomAutoId,
             server = previewToCache
         )
 
@@ -224,10 +228,10 @@ class HomeViewModel @Inject constructor(
     fun onConnectButtonClicked() {
         when (tunnelManager.connectionState.value) {
             is ConnectionState.Connected,
-            is ConnectionState.Connecting -> tunnelManager.disconnect()
+            is ConnectionState.Connecting,
+            is ConnectionState.Disconnecting -> tunnelManager.disconnect()
             is ConnectionState.Disconnected,
             is ConnectionState.Error -> tunnelManager.connect()
-            is ConnectionState.Disconnecting -> Unit
         }
     }
 
@@ -298,8 +302,35 @@ class HomeViewModel @Inject constructor(
                             it.isMoscow || it.normalizedName in settings.nonMoscowExcludedServerNames
                         }.take(16).ifEmpty { servers.take(12) }
                     }
-                    autoSelectServerUseCase.pingAllServers(targetPool) { id, ms ->
-                        subscriptionRepository.updateServerLatency(id, ms)
+                    val pendingLatencies = ConcurrentHashMap<String, Long>()
+                    val flushJob = viewModelScope.launch(Dispatchers.IO) {
+                        while (isActive) {
+                            delay(450L)
+                            if (pendingLatencies.isNotEmpty()) {
+                                val snapshot = HashMap<String, Long>()
+                                val iter = pendingLatencies.entries.iterator()
+                                while (iter.hasNext()) {
+                                    val entry = iter.next()
+                                    snapshot[entry.key] = entry.value
+                                    iter.remove()
+                                }
+                                if (snapshot.isNotEmpty()) {
+                                    runCatching { subscriptionRepository.updateServerLatenciesBatch(snapshot) }
+                                }
+                            }
+                        }
+                    }
+                    try {
+                        autoSelectServerUseCase.pingAllServers(targetPool) { id, ms ->
+                            pendingLatencies[id] = ms
+                        }
+                    } finally {
+                        flushJob.cancel()
+                        if (pendingLatencies.isNotEmpty()) {
+                            runCatching {
+                                subscriptionRepository.updateServerLatenciesBatch(HashMap(pendingLatencies))
+                            }
+                        }
                     }
                 }
             } finally {

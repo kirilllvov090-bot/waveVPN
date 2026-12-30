@@ -104,6 +104,7 @@ private class Socks5hSocket(
 
         try {
             super.connect(proxyAddress, effectiveTimeout)
+            runCatching { tcpNoDelay = true }
             val prevSoTimeout = soTimeout
             soTimeout = effectiveTimeout
 

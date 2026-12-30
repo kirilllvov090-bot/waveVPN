@@ -57,12 +57,15 @@ class WaveVpnService : VpnService() {
         const val EXTRA_SELECTION_MODE = "extra_selection_mode"
         const val EXTRA_COUNTRY_CODE = "extra_country_code"
         const val EXTRA_CONNECT_GENERATION = "extra_connect_generation"
+        const val EXTRA_CANCEL_GENERATION = "extra_cancel_generation"
+        const val EXTRA_SILENT_HANDOFF = "extra_silent_handoff"
         const val EXTRA_SPLIT_MODE = "extra_split_mode"
         const val EXTRA_SPLIT_PACKAGES = "extra_split_packages"
         const val EXTRA_FROM_NOTIFICATION = "extra_from_notification"
 
         private const val CHANNEL_ID = "wave_vpn_tunnel_channel"
         private const val NOTIFICATION_ID = 4201
+        private const val ESTABLISH_CORE_TIMEOUT_MS = 14_000L
     }
 
     @Inject lateinit var tunnelManager: TunnelManager
@@ -70,6 +73,7 @@ class WaveVpnService : VpnService() {
     @Inject lateinit var subscriptionRepository: SubscriptionRepository
     @Inject lateinit var xrayCoreWrapper: XrayCoreWrapper
     @Inject lateinit var realDelayPinger: RealDelayPinger
+    @Inject lateinit var okHttpClient: okhttp3.OkHttpClient
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val establishMutex = Mutex()
@@ -86,6 +90,9 @@ class WaveVpnService : VpnService() {
 
     @Volatile
     private var currentGeneration: Long = 0L
+
+    @Volatile
+    private var minAcceptedGeneration: Long = 0L
 
     @Volatile
     private var lastStartId: Int = -1
@@ -124,6 +131,9 @@ class WaveVpnService : VpnService() {
                 return START_NOT_STICKY
             }
             ACTION_DISCONNECT -> {
+                val cancelGen = intent.getLongExtra(EXTRA_CANCEL_GENERATION, 0L)
+                val silentHandoff = intent.getBooleanExtra(EXTRA_SILENT_HANDOFF, false)
+                minAcceptedGeneration = maxOf(minAcceptedGeneration, cancelGen, currentGeneration + 1L)
                 isStopping = true
                 if (intent.getBooleanExtra(EXTRA_FROM_NOTIFICATION, false)) {
                     tunnelManager.onExternalDisconnectRequested(null)
@@ -133,10 +143,12 @@ class WaveVpnService : VpnService() {
                 networkHandoffJob?.cancel()
                 monitorJob?.cancel()
                 tunPumpJob?.cancel()
+                val reportGen = if (cancelGen != 0L) cancelGen else currentGeneration
                 scheduleStopTunnelAndSelf(
                     errorMessage = null,
-                    generation = currentGeneration,
-                    stopStartId = startId
+                    generation = reportGen,
+                    stopStartId = startId,
+                    notifyManager = !silentHandoff
                 )
                 return START_NOT_STICKY
             }
@@ -196,7 +208,6 @@ class WaveVpnService : VpnService() {
                 }
             }
             ACTION_CONNECT -> {
-                isStopping = false
                 widgetBootstrapJob?.cancel()
                 val serverId = intent.getStringExtra(EXTRA_SERVER_ID)
                 val modeName = intent.getStringExtra(EXTRA_SELECTION_MODE)
@@ -208,15 +219,27 @@ class WaveVpnService : VpnService() {
                 val splitPackagesOverride = if (intent.hasExtra(EXTRA_SPLIT_PACKAGES)) {
                     intent.getStringArrayListExtra(EXTRA_SPLIT_PACKAGES)?.toSet()
                 } else null
-                currentGeneration = generation
 
-                // Immediately promote to foreground to satisfy Android O+ 5-second rule
+                val staleBeforeStart = generation != 0L && (
+                    generation < minAcceptedGeneration ||
+                        !tunnelManager.isCurrentGeneration(generation)
+                    )
+
+                // Always satisfy Android O+ startForegroundService() contract before stopping
                 val promoted = promoteForeground(
                     buildNotification(
                         title = "WaveVPN • Подключение…",
                         subtitle = "Настраиваем защищённый туннель"
                     )
                 )
+                if (staleBeforeStart) {
+                    Timber.d("Discarding stale ACTION_CONNECT generation #%d (min=%d)", generation, minAcceptedGeneration)
+                    if (isStopping || synchronized(tunLock) { tunInterface == null }) {
+                        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                        stopSelfResult(startId)
+                    }
+                    return START_NOT_STICKY
+                }
                 if (!promoted) {
                     tunnelManager.onServiceDisconnected(
                         "Система ограничила запуск VPN в фоне. Откройте приложение.",
@@ -226,11 +249,15 @@ class WaveVpnService : VpnService() {
                     return START_NOT_STICKY
                 }
 
+                isStopping = false
+                currentGeneration = generation
+
                 networkHandoffJob?.cancel()
                 establishJob?.cancel()
                 establishJob = serviceScope.launch {
                     establishMutex.withLock {
-                        if (isStopping || (generation != 0L && !tunnelManager.isCurrentGeneration(generation))) {
+                        if (isStaleConnect(generation)) {
+                            releaseForegroundIfIdle(startId, generation)
                             return@withLock
                         }
                         establishTunnel(
@@ -250,6 +277,7 @@ class WaveVpnService : VpnService() {
 
     override fun onRevoke() {
         Timber.w("VPN permission revoked by system")
+        minAcceptedGeneration = maxOf(minAcceptedGeneration, currentGeneration + 1L)
         isStopping = true
         tunnelManager.onExternalDisconnectRequested("Разрешение VPN было отозвано системой")
         widgetBootstrapJob?.cancel()
@@ -266,6 +294,7 @@ class WaveVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        minAcceptedGeneration = maxOf(minAcceptedGeneration, currentGeneration + 1L)
         isStopping = true
         unregisterNetworkMonitor()
         widgetBootstrapJob?.cancel()
@@ -273,26 +302,51 @@ class WaveVpnService : VpnService() {
         networkHandoffJob?.cancel()
         monitorJob?.cancel()
         tunPumpJob?.cancel()
-        // Never block the Android Main Thread with runBlocking in onDestroy(); tear down
-        // native hev-socks5-tunnel + Xray BEFORE closing TUN fd on an IO coroutine, with a
-        // hard timeout so a stuck mutex can never leak an open TUN descriptor.
+        // Never block the Android Main Thread in onDestroy(); tear down native hev-socks5-tunnel +
+        // Xray BEFORE closing TUN fd on an IO coroutine, falling back to non-mutex forceStopTunnelNow().
         val scopeToCancel = serviceScope
         CoroutineScope(Dispatchers.IO).launch(NonCancellable) {
-            val locked = withTimeoutOrNull(1200L) {
+            val locked = withTimeoutOrNull(800L) {
                 establishMutex.withLock {
-                    withTimeoutOrNull(1000L) { runCatching { xrayCoreWrapper.stopTunnel() } }
+                    withTimeoutOrNull(800L) { runCatching { xrayCoreWrapper.stopTunnel() } }
+                        ?: runCatching { xrayCoreWrapper.forceStopTunnelNow() }
                     closeTunQuietly()
                     xrayCoreWrapper.clearProtectCallback()
                 }
                 true
             }
             if (locked == null) {
+                runCatching { xrayCoreWrapper.forceStopTunnelNow() }
                 closeTunQuietly()
                 xrayCoreWrapper.clearProtectCallback()
             }
             scopeToCancel.cancel()
         }
         super.onDestroy()
+    }
+
+    private fun isStaleConnect(generation: Long): Boolean {
+        if (isStopping) return true
+        if (generation != 0L) {
+            if (generation < minAcceptedGeneration) return true
+            if (!tunnelManager.isCurrentGeneration(generation)) return true
+        }
+        return false
+    }
+
+    private fun releaseForegroundIfIdle(startId: Int, generation: Long) {
+        if (!isStaleConnect(generation)) return
+        val shouldStopService = isStopping || lastStartId == startId
+        if (shouldStopService) {
+            closeTunQuietly()
+            currentServer = null
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            if (lastStartId == startId) {
+                stopSelfResult(startId)
+            } else if (isStopping) {
+                stopSelf()
+            }
+        }
     }
 
     private suspend fun establishTunnel(
@@ -305,7 +359,8 @@ class WaveVpnService : VpnService() {
     ) {
         try {
             currentCoroutineContext().ensureActive()
-            if (isStopping || (generation != 0L && !tunnelManager.isCurrentGeneration(generation))) {
+            if (isStaleConnect(generation)) {
+                releaseForegroundIfIdle(startId, generation)
                 return
             }
 
@@ -329,13 +384,18 @@ class WaveVpnService : VpnService() {
             networkHandoffJob?.cancel()
             monitorJob?.cancel()
             tunPumpJob?.cancel()
-            withTimeoutOrNull(1800L) {
+            val stoppedOld = withTimeoutOrNull(1200L) {
                 runCatching { xrayCoreWrapper.stopTunnel() }
+                true
+            }
+            if (stoppedOld == null) {
+                runCatching { xrayCoreWrapper.forceStopTunnelNow() }
             }
             closeTunQuietly()
 
             currentCoroutineContext().ensureActive()
-            if (isStopping || (generation != 0L && !tunnelManager.isCurrentGeneration(generation))) {
+            if (isStaleConnect(generation)) {
+                releaseForegroundIfIdle(startId, generation)
                 return
             }
 
@@ -344,8 +404,15 @@ class WaveVpnService : VpnService() {
             Timber.d("establishTunnel cancelled")
             // Ensure partial native tunnel / TUN fd is never leaked on mid-connect cancellation
             withContext(NonCancellable) {
-                withTimeoutOrNull(1200L) { runCatching { xrayCoreWrapper.stopTunnel() } }
+                val stopped = withTimeoutOrNull(900L) {
+                    runCatching { xrayCoreWrapper.stopTunnel() }
+                    true
+                }
+                if (stopped == null) {
+                    runCatching { xrayCoreWrapper.forceStopTunnelNow() }
+                }
                 closeTunQuietly()
+                releaseForegroundIfIdle(startId, generation)
             }
             throw ce
         } catch (e: Throwable) {
@@ -365,13 +432,22 @@ class WaveVpnService : VpnService() {
         generation: Long,
         startId: Int
     ) {
+        val primaryDns = XrayConfigGenerator.sanitizeDnsServer(settings.dnsPrimary, "1.1.1.1")
+        val secondaryDns = XrayConfigGenerator.sanitizeDnsServer(settings.dnsSecondary, "8.8.8.8")
         val builder = Builder()
             .setSession("WaveVPN • ${server.name}")
             .setMtu(XrayConfigGenerator.TUN_MTU)
             .addAddress(XrayConfigGenerator.TUN_IPV4, 30)
             .addRoute("0.0.0.0", 0)
-            .addDnsServer(settings.dnsPrimary.ifBlank { "1.1.1.1" })
-            .addDnsServer(settings.dnsSecondary.ifBlank { "8.8.8.8" })
+        var addedDns = false
+        runCatching { builder.addDnsServer(primaryDns); addedDns = true }
+        if (secondaryDns != primaryDns) {
+            runCatching { builder.addDnsServer(secondaryDns); addedDns = true }
+        }
+        if (!addedDns) {
+            runCatching { builder.addDnsServer("1.1.1.1") }
+            runCatching { builder.addDnsServer("8.8.8.8") }
+        }
 
         // Capture IPv6 inside TUN only when IPv6 is explicitly enabled
         if (settings.ipv6Enabled) {
@@ -392,46 +468,61 @@ class WaveVpnService : VpnService() {
 
         applySplitTunneling(builder, settings, excludeSelf = true)
 
-        if (isStopping || (generation != 0L && !tunnelManager.isCurrentGeneration(generation))) {
+        if (isStaleConnect(generation)) {
+            releaseForegroundIfIdle(startId, generation)
             return
         }
-
-        val pfd = builder.establish()
-        if (pfd == null) {
-            tearDownLocked(
-                "Не удалось создать TUN-интерфейс. Проверьте VPN-разрешение.",
-                generation,
-                stopStartId = startId
-            )
-            return
-        }
-        if (isStopping || (generation != 0L && !tunnelManager.isCurrentGeneration(generation))) {
-            runCatching { pfd.close() }
-            return
-        }
-        synchronized(tunLock) {
-            tunInterface = pfd
-        }
-        currentServer = server
-
-        bindUnderlyingPhysicalNetwork(activeNet)
 
         var coreAsyncError: String? = null
-        // startCore dynamically allocates a free local SOCKS5 port (avoiding 10808 bind collisions!)
-        val coreResult = xrayCoreWrapper.startCore(
-            server = server,
-            settings = settings,
-            tunFd = pfd.fd,
-            onError = { err -> coreAsyncError = err }
-        )
+        // Defer builder.establish() until Xray-core's local SOCKS5 proxy is confirmed listening!
+        // That way DNS stalls, Xray errors, or mid-connect Cancel NEVER leave an open Android VPN TUN.
+        val coreResult = withTimeoutOrNull(ESTABLISH_CORE_TIMEOUT_MS) {
+            xrayCoreWrapper.startCoreWithDeferredTun(
+                server = server,
+                settings = settings,
+                onError = { err -> coreAsyncError = err },
+                openTun = {
+                    if (isStaleConnect(generation)) return@startCoreWithDeferredTun null
+                    closeTunQuietly()
+                    val pfd = builder.establish() ?: return@startCoreWithDeferredTun null
+                    if (isStaleConnect(generation)) {
+                        runCatching { pfd.close() }
+                        return@startCoreWithDeferredTun null
+                    }
+                    synchronized(tunLock) {
+                        tunInterface = pfd
+                    }
+                    currentServer = server
+                    bindUnderlyingPhysicalNetwork(activeNet)
+                    pfd
+                }
+            )
+        }
+
+        if (coreResult == null) {
+            Timber.w("establishXrayTunnel timed out after %dms for %s", ESTABLISH_CORE_TIMEOUT_MS, server.name)
+            runCatching { xrayCoreWrapper.forceStopTunnelNow() }
+            closeTunQuietly()
+            if (isStaleConnect(generation)) {
+                releaseForegroundIfIdle(startId, generation)
+            } else {
+                tearDownLocked(
+                    "Превышено время запуска VPN-ядра. Попробуйте другой сервер.",
+                    generation,
+                    stopStartId = startId
+                )
+            }
+            return
+        }
+
+        if (isStaleConnect(generation)) {
+            tearDownLocked(null, generation, stopStartId = startId)
+            return
+        }
+
         if (coreResult.isFailure) {
             val msg = coreAsyncError ?: coreResult.exceptionOrNull()?.localizedMessage ?: "неизвестная ошибка"
             tearDownLocked("Ошибка запуска Xray-core: $msg", generation, stopStartId = startId)
-            return
-        }
-
-        if (isStopping || (generation != 0L && !tunnelManager.isCurrentGeneration(generation))) {
-            tearDownLocked(null, generation, stopStartId = startId)
             return
         }
 
@@ -636,8 +727,10 @@ class WaveVpnService : VpnService() {
             var initialized = false
             var ticks = 0
             var consecutiveFailures = 0
+            var consecutiveCoreDead = 0
             var rxBytesSinceLastProbe = 0L
             var liveSettings = initialSettings
+            var wasShowingSpeed = initialSettings.showSpeedInNotification
 
             while (
                 isActive &&
@@ -656,6 +749,34 @@ class WaveVpnService : VpnService() {
                 if (ticks % 5 == 0) {
                     liveSettings = runCatching { settingsDataStore.getCurrentSettings() }
                         .getOrDefault(liveSettings)
+                    if (wasShowingSpeed && !liveSettings.showSpeedInNotification) {
+                        updateNotification(
+                            title = "WaveVPN • ${server.flagEmoji} ${server.name}",
+                            subtitle = "${server.protocolBadge} • Защищено"
+                        )
+                    }
+                    wasShowingSpeed = liveSettings.showSpeedInNotification
+
+                    // Live native core watchdog: if Xray/hev-tunnel crashed unexpectedly while TUN is up,
+                    // recover automatically instead of staying falsely "Connected" with zero internet.
+                    if (!xrayCoreWrapper.isCoreHealthy()) {
+                        consecutiveCoreDead++
+                        if (consecutiveCoreDead >= 2) {
+                            Timber.w("Xray core became unhealthy while connected to %s; triggering recovery", server.name)
+                            if (liveSettings.autoFailover && tunnelManager.isNetworkAvailable()) {
+                                tunnelManager.triggerFailover(server.id)
+                            } else {
+                                tearDownLocked(
+                                    errorMessage = "Соединение VPN-ядра прервано. Подключитесь повторно.",
+                                    generation = generation,
+                                    stopStartId = lastStartId
+                                )
+                            }
+                            break
+                        }
+                    } else {
+                        consecutiveCoreDead = 0
+                    }
                 }
 
                 val tunnelStats = xrayCoreWrapper.getTunnelTrafficBytes()
@@ -689,9 +810,11 @@ class WaveVpnService : VpnService() {
                     )
                 }
 
-                // Traffic-aware health watchdog every 45 seconds for automatic failover:
+                // Traffic-aware end-to-end health watchdog every 45 seconds for automatic failover:
                 // - Skips probing completely if real downlink traffic is actively flowing through the tunnel
                 //   (eliminating false failover disconnects during active browsing/streaming).
+                // - Probes real forwarding THROUGH the active Xray SOCKS5h tunnel (catching DPI-stalled
+                //   and composite JSON nodes that still answer raw TCP SYN).
                 // - Requires 3 consecutive confirmed failures (4 on cellular) before switching servers.
                 if (ticks % 45 == 0) {
                     val hadRecentDownload = rxBytesSinceLastProbe > 512L
@@ -702,15 +825,23 @@ class WaveVpnService : VpnService() {
                         consecutiveFailures = 0
                     } else if (
                         !server.protocol.isWireGuardFamily &&
-                        !server.isRawXrayJson &&
                         tunnelManager.isNetworkAvailable()
                     ) {
                         val failureThreshold = if (lastPhysicalIsCellular) 4 else 3
-                        val serverReachable = realDelayPinger.measureLatencyMs(server) != null
-                        if (!serverReachable && tunnelManager.isNetworkAvailable()) {
+                        val tunnelAlive = xrayCoreWrapper.probeActiveTunnelMs(
+                            baseClient = okHttpClient,
+                            timeoutMs = if (lastPhysicalIsCellular) 5_000L else 3_800L
+                        ) != null
+                        if (!tunnelAlive && tunnelManager.isNetworkAvailable()) {
                             consecutiveFailures++
+                            Timber.d(
+                                "Idle tunnel health probe failed for %s (%d/%d)",
+                                server.name,
+                                consecutiveFailures,
+                                failureThreshold
+                            )
                             if (consecutiveFailures >= failureThreshold) {
-                                Timber.w("Server %s failed %d health checks; invoking failover", server.name, consecutiveFailures)
+                                Timber.w("Server %s failed %d end-to-end health checks; invoking failover", server.name, consecutiveFailures)
                                 tunnelManager.triggerFailover(server.id)
                                 break
                             }
@@ -731,29 +862,32 @@ class WaveVpnService : VpnService() {
     private fun scheduleStopTunnelAndSelf(
         errorMessage: String? = null,
         generation: Long = currentGeneration,
-        stopStartId: Int? = null
+        stopStartId: Int? = null,
+        notifyManager: Boolean = true
     ) {
         serviceScope.launch(NonCancellable) {
-            val acquired = withTimeoutOrNull(1500L) {
+            val acquired = withTimeoutOrNull(550L) {
                 establishMutex.withLock {
                     // If a newer ACTION_CONNECT arrived while we waited for establishMutex, let the new
                     // connect flow take over without firing a stale disconnect or killing the service.
                     if (!isStopping) return@withLock
-                    tearDownLocked(errorMessage, generation, stopStartId)
+                    tearDownLocked(errorMessage, generation, stopStartId, notifyManager)
                 }
                 true
             }
             if (acquired == null && isStopping) {
-                Timber.w("establishMutex timed out during disconnect; forcing immediate TUN close & service stop")
+                Timber.w("establishMutex timed out during disconnect; forcing immediate non-mutex teardown")
                 unregisterNetworkMonitor()
                 networkHandoffJob?.cancel()
                 monitorJob?.cancel()
                 tunPumpJob?.cancel()
                 lastPhysicalNetworkHandle = -1L
-                withTimeoutOrNull(800L) { runCatching { xrayCoreWrapper.stopTunnel() } }
+                runCatching { xrayCoreWrapper.forceStopTunnelNow() }
                 closeTunQuietly()
                 currentServer = null
-                tunnelManager.onServiceDisconnected(errorMessage, generation)
+                if (notifyManager) {
+                    tunnelManager.onServiceDisconnected(errorMessage, generation)
+                }
                 if (isStopping) {
                     runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
                     stopSelf()
@@ -765,21 +899,30 @@ class WaveVpnService : VpnService() {
     private suspend fun tearDownLocked(
         errorMessage: String? = null,
         generation: Long = currentGeneration,
-        stopStartId: Int? = null
+        stopStartId: Int? = null,
+        notifyManager: Boolean = true
     ) = withContext(NonCancellable) {
         unregisterNetworkMonitor()
         networkHandoffJob?.cancel()
         monitorJob?.cancel()
         tunPumpJob?.cancel()
         lastPhysicalNetworkHandle = -1L
-        withTimeoutOrNull(1500L) {
+        val stopped = withTimeoutOrNull(1100L) {
             runCatching { xrayCoreWrapper.stopTunnel() }
+            true
+        }
+        if (stopped == null) {
+            runCatching { xrayCoreWrapper.forceStopTunnelNow() }
         }
         closeTunQuietly()
         currentServer = null
-        tunnelManager.onServiceDisconnected(errorMessage, generation)
+        if (notifyManager) {
+            tunnelManager.onServiceDisconnected(errorMessage, generation)
+        }
 
-        val stillOwnsLifecycle = isStopping || (generation == 0L || currentGeneration == generation)
+        val stillOwnsLifecycle = isStopping ||
+            (generation == 0L || currentGeneration == generation) ||
+            (generation != 0L && !tunnelManager.isCurrentGeneration(generation))
         val noNewerStartCommand = isStopping || stopStartId == null || lastStartId == stopStartId
         if (stillOwnsLifecycle && noNewerStartCommand) {
             isStopping = true

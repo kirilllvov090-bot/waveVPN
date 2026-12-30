@@ -7,6 +7,8 @@ import com.wavevpn.app.domain.model.VpnProtocol
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
@@ -612,6 +614,7 @@ class AutoSelectServerUseCase(
         }
 
         for ((waveIndex, wave) in waves.withIndex()) {
+            currentCoroutineContext().ensureActive()
             val waveResults = coroutineScope {
                 val semaphore = Semaphore(stage2Concurrency)
                 wave.map { server ->

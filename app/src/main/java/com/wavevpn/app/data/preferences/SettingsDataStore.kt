@@ -80,35 +80,16 @@ class SettingsDataStore @Inject constructor(
         encodeDefaults = true
     }
 
-    private fun ensureStartupCacheSeeded() {
-        if (startupPrefs.contains("theme_mode")) return
-        runCatching {
-            val prefs = kotlinx.coroutines.runBlocking {
-                kotlinx.coroutines.withTimeoutOrNull(300L) {
-                    context.waveSettingsDataStore.data.first()
-                }
-            }
-            val resolvedTheme = prefs?.get(Keys.THEME_MODE)
-                ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
-                ?: ThemeMode.DYNAMIC
-            val resolvedReduced = prefs?.get(Keys.REDUCED_ANIMATIONS) ?: false
-            startupPrefs.edit()
-                .putString("theme_mode", resolvedTheme.name)
-                .putBoolean("reduced_animations", resolvedReduced)
-                .apply()
-        }
-    }
+    @Volatile
+    private var lastPreviewCacheKey: String? = null
 
     fun getCachedThemeMode(): ThemeMode {
-        ensureStartupCacheSeeded()
         val raw = runCatching { startupPrefs.getString("theme_mode", null) }.getOrNull()
         return raw?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() } ?: ThemeMode.DYNAMIC
     }
 
-    fun getCachedReducedAnimations(): Boolean {
-        ensureStartupCacheSeeded()
-        return runCatching { startupPrefs.getBoolean("reduced_animations", false) }.getOrDefault(false)
-    }
+    fun getCachedReducedAnimations(): Boolean =
+        runCatching { startupPrefs.getBoolean("reduced_animations", false) }.getOrDefault(false)
 
     private fun cacheThemeModeSync(mode: ThemeMode) {
         runCatching { startupPrefs.edit().putString("theme_mode", mode.name).apply() }
@@ -214,13 +195,27 @@ class SettingsDataStore @Inject constructor(
         mode: SelectionMode,
         selectedServerId: String?,
         autoCountryCode: String?,
-        server: ServerNode?
+        server: ServerNode?,
+        selectedCustomAutoId: String? = null
     ) {
+        val cacheKey = buildString {
+            append(mode.name).append('|')
+            append(selectedServerId.orEmpty()).append('|')
+            append(autoCountryCode.orEmpty()).append('|')
+            append(selectedCustomAutoId.orEmpty()).append('|')
+            append(server?.id.orEmpty()).append('|')
+            append(server?.name.orEmpty()).append('|')
+            append(server?.latencyMs ?: -1L)
+        }
+        if (lastPreviewCacheKey == cacheKey) return
+        lastPreviewCacheKey = cacheKey
+
         runCatching {
             val editor = startupPrefs.edit()
                 .putString("startup_selection_mode", mode.name)
                 .putString("startup_selected_server_id", selectedServerId ?: "")
                 .putString("startup_auto_country", autoCountryCode ?: "")
+                .putString("startup_custom_auto_id", selectedCustomAutoId ?: "")
             if (server != null) {
                 writeServerPreviewToEditor(editor, server)
             }
@@ -239,10 +234,14 @@ class SettingsDataStore @Inject constructor(
         val autoCountry = runCatching {
             startupPrefs.getString("startup_auto_country", null)?.takeIf { it.isNotBlank() }
         }.getOrNull()
+        val customAutoId = runCatching {
+            startupPrefs.getString("startup_custom_auto_id", null)?.takeIf { it.isNotBlank() }
+        }.getOrNull()
         return AppSettings(
             selectionMode = mode,
             selectedServerId = selectedId,
             autoCountryCode = autoCountry,
+            selectedCustomAutoId = customAutoId,
             themeMode = getCachedThemeMode(),
             reducedAnimations = getCachedReducedAnimations()
         )
