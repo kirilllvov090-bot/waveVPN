@@ -392,7 +392,7 @@ class AutoSelectServerUseCase(
         val semaphore = Semaphore(stage1Concurrency)
         servers.map { server ->
             async {
-                val measured = if (!isValidServerCandidate(server)) {
+                val measured = if (!server.isDnsOnly && !isValidServerCandidate(server)) {
                     null
                 } else {
                     semaphore.withPermit {
@@ -708,6 +708,7 @@ class AutoSelectServerUseCase(
     }
 
     internal fun isValidServerCandidate(server: ServerNode): Boolean {
+        if (server.isDnsOnly) return false
         if (server.isRawXrayJson) return true
         val host = server.address.trim().lowercase()
         if (host.isEmpty() || server.port !in 1..65535) return false

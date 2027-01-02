@@ -13,6 +13,7 @@ import com.wavevpn.app.domain.model.IpInfo
 import com.wavevpn.app.domain.model.ServerNode
 import com.wavevpn.app.domain.model.Subscription
 import com.wavevpn.app.domain.parser.CountryDetector
+import com.wavevpn.app.domain.parser.CustomDnsParser
 import com.wavevpn.app.domain.parser.SubscriptionParser
 import com.wavevpn.app.vpn.Socks5hPlaceholderDns
 import com.wavevpn.app.vpn.Socks5hSocketFactory
@@ -320,6 +321,74 @@ class SubscriptionRepository @Inject constructor(
 
     suspend fun deleteServer(serverId: String) = withContext(Dispatchers.IO) {
         serverDao.deleteById(serverId)
+    }
+
+    suspend fun addCustomDnsServer(
+        rawAddress: String,
+        customName: String = ""
+    ): Result<ServerNode> = withContext(Dispatchers.IO) {
+        val parsed = CustomDnsParser.parse(rawAddress).getOrElse { err ->
+            return@withContext Result.failure(err)
+        }
+        val existingNodes = serverDao.getBySubscription(CustomDnsParser.CUSTOM_DNS_SUBSCRIPTION_ID)
+            .map { it.toDomain() }
+        val duplicate = existingNodes.firstOrNull {
+            it.rawUri.equals(parsed.canonicalUri, ignoreCase = true)
+        }
+        if (duplicate != null) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Этот DNS-сервер уже добавлен («${duplicate.name}»)")
+            )
+        }
+        val node = CustomDnsParser.toServerNode(
+            parsed = parsed,
+            customName = customName
+        )
+        val now = System.currentTimeMillis()
+        val parentSub = Subscription(
+            id = CustomDnsParser.CUSTOM_DNS_SUBSCRIPTION_ID,
+            name = "Свои DNS-серверы",
+            url = "local://custom-dns",
+            lastUpdated = now,
+            serverCount = existingNodes.size + 1,
+            autoUpdateEnabled = false
+        )
+        subscriptionDao.upsert(parentSub.toEntity())
+        serverDao.upsertAll(listOf(node.toEntity()))
+        _serversUpdatedEvents.tryEmit(now)
+        Result.success(node)
+    }
+
+    suspend fun deleteCustomDnsServer(serverId: String) = withContext(Dispatchers.IO) {
+        val target = serverDao.getById(serverId)?.toDomain()
+        serverDao.deleteById(serverId)
+        if (target != null) {
+            if (target.isFavorite) {
+                runCatching {
+                    settingsDataStore.setFavoriteServer(
+                        normalizedName = normalizeServerName(target.name),
+                        endpointKey = target.favoriteEndpointKey,
+                        isFavorite = false
+                    )
+                }
+            }
+            runCatching { settingsDataStore.setFavorite2Server(target, isFavorite2 = false) }
+        }
+        val remaining = serverDao.getBySubscription(CustomDnsParser.CUSTOM_DNS_SUBSCRIPTION_ID)
+        if (remaining.isEmpty()) {
+            subscriptionDao.deleteById(CustomDnsParser.CUSTOM_DNS_SUBSCRIPTION_ID)
+        } else {
+            val existingSub = subscriptionDao.getById(CustomDnsParser.CUSTOM_DNS_SUBSCRIPTION_ID)?.toDomain()
+            if (existingSub != null) {
+                subscriptionDao.upsert(
+                    existingSub.copy(
+                        serverCount = remaining.size,
+                        lastUpdated = System.currentTimeMillis()
+                    ).toEntity()
+                )
+            }
+        }
+        _serversUpdatedEvents.tryEmit(System.currentTimeMillis())
     }
 
     private data class AttemptPayload(

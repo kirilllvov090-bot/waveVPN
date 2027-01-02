@@ -1040,7 +1040,7 @@ class SubscriptionParser {
                 credential = server?.str("password") ?: settings?.str("password") ?: hyStream?.str("auth") ?: ""
                 cipher = server?.str("method") ?: ""
             }
-            VpnProtocol.WIREGUARD, VpnProtocol.AMNEZIA_WG -> return null
+            VpnProtocol.WIREGUARD, VpnProtocol.AMNEZIA_WG, VpnProtocol.CUSTOM_DNS -> return null
         }
 
         if (address.isBlank() || port !in 1..65535) return null

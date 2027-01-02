@@ -756,6 +756,13 @@ object XrayConfigGenerator {
                     })
                 })
             }
+
+            VpnProtocol.CUSTOM_DNS -> {
+                put("protocol", "freedom")
+                put("settings", buildJsonObject {
+                    put("domainStrategy", effectiveDomainStrategy)
+                })
+            }
         }
     }
 

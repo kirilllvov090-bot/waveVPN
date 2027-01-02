@@ -1,8 +1,11 @@
 package com.wavevpn.app.ui.screens.settings
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -29,17 +32,23 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SignalCellularAlt
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarOutline
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.ToggleOn
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Widgets
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -97,12 +106,41 @@ fun SettingsScreen(
     var showExclusionsSheet by remember { mutableStateOf(false) }
     var showCustomAutoEditor by remember { mutableStateOf(false) }
     var editingCustomGroup by remember { mutableStateOf<CustomAutoSelectGroup?>(null) }
+    var showCreateCustomDnsSheet by remember { mutableStateOf(false) }
+    var pendingDnsLaunchServer by remember { mutableStateOf<ServerNode?>(null) }
+
+    val vpnPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val pending = pendingDnsLaunchServer
+        pendingDnsLaunchServer = null
+        if (result.resultCode == Activity.RESULT_OK && pending != null) {
+            viewModel.launchCustomDnsServer(pending)
+        }
+    }
+
+    fun requestLaunchCustomDns(server: ServerNode) {
+        val intent = viewModel.prepareVpnIntent()
+        if (intent != null) {
+            pendingDnsLaunchServer = server
+            vpnPermissionLauncher.launch(intent)
+        } else {
+            viewModel.launchCustomDnsServer(server)
+        }
+    }
 
     // Track expand/collapse state for each collapsible category (all start collapsed for a clean overview)
     val expandedSections = remember { mutableStateMapOf<String, Boolean>() }
     fun isExpanded(key: String): Boolean = expandedSections[key] == true
     fun toggleSection(key: String) {
         expandedSections[key] = !(expandedSections[key] ?: false)
+    }
+
+    if (showCreateCustomDnsSheet) {
+        CreateCustomDnsSheet(
+            onCreate = viewModel::createCustomDnsServer,
+            onDismiss = { showCreateCustomDnsSheet = false }
+        )
     }
 
     if (showExclusionsSheet) {
@@ -238,6 +276,171 @@ fun SettingsScreen(
                     testTag = "settings_tls_fragment_switch",
                     onCheckedChange = viewModel::setTlsFragmentEnabled
                 )
+            }
+        }
+
+        // 1b. 🌐 Свои DNS-серверы (DNS через VPN-туннель)
+        item(key = "section_custom_dns", contentType = "settings_section") {
+            val dnsList = uiState.customDnsServers
+            CollapsibleSettingsSection(
+                icon = Icons.Rounded.Dns,
+                iconContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+                title = "Свои DNS-серверы",
+                subtitle = if (dnsList.isEmpty()) {
+                    "Создать свой DNS (домен или IP) через VPN-туннель"
+                } else {
+                    "Создано: ${dnsList.size} • Работа через VPN-туннель"
+                },
+                expanded = isExpanded("custom_dns"),
+                onToggle = { toggleSection("custom_dns") },
+                testTag = "settings_section_custom_dns"
+            ) {
+                Text(
+                    text = "Созданные DNS-серверы запускаются через VPN-туннель (только DNS) и появляются в списке серверов — их можно добавлять в избранное и удалять.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+
+                if (dnsList.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        dnsList.forEach { dnsServer ->
+                            val isActive = uiState.activeDnsServerId == dnsServer.id
+                            val isConnecting = uiState.connectingDnsServerId == dnsServer.id
+                            val endpointLabel = when (dnsServer.network.lowercase()) {
+                                "auto" -> dnsServer.address
+                                "udp" -> if (dnsServer.port == 53) dnsServer.address else "${dnsServer.address}:${dnsServer.port}"
+                                "dot" -> if (dnsServer.port == 853) dnsServer.address else "${dnsServer.address}:${dnsServer.port}"
+                                "doh" -> dnsServer.rawUri.removePrefix("https://")
+                                else -> dnsServer.address
+                            }
+                            Surface(
+                                shape = WaveOrganicShapes.ExpressiveCard,
+                                color = if (isActive) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainer
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("settings_custom_dns_item_${dnsServer.id}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = dnsServer.name,
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = buildString {
+                                                append(dnsServer.protocolBadge)
+                                                append(" • ")
+                                                append(endpointLabel)
+                                                if (isActive) append(" • Активен")
+                                                else if (isConnecting) append(" • Подключение…")
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (isActive) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            if (isActive || isConnecting) {
+                                                viewModel.disconnectCustomDnsServer()
+                                            } else {
+                                                requestLaunchCustomDns(dnsServer)
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("settings_toggle_dns_${dnsServer.id}")
+                                    ) {
+                                        if (isConnecting) {
+                                            CircularProgressIndicator(
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = if (isActive) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                                contentDescription = if (isActive) {
+                                                    "Остановить DNS ${dnsServer.name}"
+                                                } else {
+                                                    "Запустить DNS ${dnsServer.name}"
+                                                },
+                                                tint = if (isActive) {
+                                                    MaterialTheme.colorScheme.error
+                                                } else {
+                                                    MaterialTheme.colorScheme.primary
+                                                },
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { viewModel.toggleCustomDnsFavorite(dnsServer) },
+                                        modifier = Modifier.testTag("settings_fav_dns_${dnsServer.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (dnsServer.isFavorite) Icons.Rounded.Star else Icons.Rounded.StarOutline,
+                                            contentDescription = if (dnsServer.isFavorite) {
+                                                "Убрать ${dnsServer.name} из избранного"
+                                            } else {
+                                                "Добавить ${dnsServer.name} в избранное"
+                                            },
+                                            tint = if (dnsServer.isFavorite) {
+                                                MaterialTheme.colorScheme.tertiary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { viewModel.deleteCustomDnsServer(dnsServer) },
+                                        modifier = Modifier.testTag("settings_delete_dns_${dnsServer.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Удалить ${dnsServer.name}",
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
+                FilledTonalButton(
+                    onClick = { showCreateCustomDnsSheet = true },
+                    shape = WaveOrganicShapes.OrganicPill,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_create_custom_dns_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Создать сервер DNS", style = MaterialTheme.typography.labelLarge)
+                }
             }
         }
 

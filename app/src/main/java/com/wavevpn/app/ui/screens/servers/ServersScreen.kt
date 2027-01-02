@@ -40,6 +40,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Speed
@@ -152,6 +153,14 @@ fun ServersScreen(
             onSelectServer = {
                 viewModel.selectManualServer(liveServer)
                 actionSheetServer = null
+            },
+            onDeleteCustomDns = if (liveServer.isDnsOnly) {
+                {
+                    viewModel.deleteCustomDnsServer(liveServer)
+                    actionSheetServer = null
+                }
+            } else {
+                null
             }
         )
     }
@@ -564,6 +573,24 @@ fun ServersScreen(
                                 )
                             }
                         }
+                        if (uiState.customDnsServers.isNotEmpty() || uiState.filter == ServerFilter.DNS) {
+                            item(key = "chip_dns") {
+                                FilterChip(
+                                    selected = uiState.filter == ServerFilter.DNS,
+                                    onClick = { viewModel.setFilter(ServerFilter.DNS) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Dns,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    },
+                                    label = { Text("DNS (${uiState.customDnsServers.size})") },
+                                    modifier = Modifier.testTag("filter_dns_chip")
+                                )
+                            }
+                        }
                         item(key = "chip_france") {
                             FilterChip(
                                 selected = uiState.filter == ServerFilter.FRANCE,
@@ -681,7 +708,12 @@ fun ServersScreen(
                             actionSheetServer = server
                         },
                         onStarClick = { viewModel.toggleFavorite(server) },
-                        onFavorite2Click = { viewModel.toggleFavorite2(server) }
+                        onFavorite2Click = { viewModel.toggleFavorite2(server) },
+                        onDeleteCustomDns = if (server.isDnsOnly) {
+                            { viewModel.deleteCustomDnsServer(server) }
+                        } else {
+                            null
+                        }
                     )
                 }
 
@@ -725,7 +757,12 @@ fun ServersScreen(
                             actionSheetServer = server
                         },
                         onStarClick = { viewModel.toggleFavorite(server) },
-                        onFavorite2Click = { viewModel.toggleFavorite2(server) }
+                        onFavorite2Click = { viewModel.toggleFavorite2(server) },
+                        onDeleteCustomDns = if (server.isDnsOnly) {
+                            { viewModel.deleteCustomDnsServer(server) }
+                        } else {
+                            null
+                        }
                     )
                 }
             } else {
@@ -760,7 +797,12 @@ fun ServersScreen(
                             actionSheetServer = server
                         },
                         onStarClick = { viewModel.toggleFavorite(server) },
-                        onFavorite2Click = { viewModel.toggleFavorite2(server) }
+                        onFavorite2Click = { viewModel.toggleFavorite2(server) },
+                        onDeleteCustomDns = if (server.isDnsOnly) {
+                            { viewModel.deleteCustomDnsServer(server) }
+                        } else {
+                            null
+                        }
                     )
                 }
             }
@@ -776,7 +818,8 @@ private fun ServerLongPressSheet(
     onDismiss: () -> Unit,
     onToggleFavorite: () -> Unit,
     onToggleFavorite2: () -> Unit,
-    onSelectServer: () -> Unit
+    onSelectServer: () -> Unit,
+    onDeleteCustomDns: (() -> Unit)? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -814,7 +857,7 @@ private fun ServerLongPressSheet(
                         maxExpandedLines = 3
                     )
                     Text(
-                        text = "${server.protocolBadge} • ${server.address}:${server.port}",
+                        text = formatServerSubtitle(server),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -963,6 +1006,43 @@ private fun ServerLongPressSheet(
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                }
+            }
+
+            if (onDeleteCustomDns != null) {
+                Surface(
+                    shape = WaveOrganicShapes.ExpressiveCard,
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(WaveOrganicShapes.ExpressiveCard)
+                        .testTag("sheet_delete_custom_dns_action")
+                        .clickable(onClick = onDeleteCustomDns)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Удалить DNS-сервер",
+                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "Убрать этот DNS из списка серверов",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1294,7 +1374,8 @@ private fun ServerNodeRowCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     onStarClick: () -> Unit,
-    onFavorite2Click: () -> Unit
+    onFavorite2Click: () -> Unit,
+    onDeleteCustomDns: (() -> Unit)? = null
 ) {
     val starTint = if (server.isFavorite) {
         MaterialTheme.colorScheme.tertiary
@@ -1357,7 +1438,7 @@ private fun ServerNodeRowCard(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "${server.protocolBadge} • ${server.address}:${server.port}",
+                    text = formatServerSubtitle(server),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -1394,8 +1475,35 @@ private fun ServerNodeRowCard(
                     }
                 )
             }
+            if (onDeleteCustomDns != null) {
+                IconButton(
+                    onClick = onDeleteCustomDns,
+                    modifier = Modifier.testTag("delete_custom_dns_${server.id}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Удалить DNS-сервер ${server.name}",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
         }
     }
+}
+
+private fun formatServerSubtitle(server: ServerNode): String {
+    if (!server.isDnsOnly) {
+        return "${server.protocolBadge} • ${server.address}:${server.port}"
+    }
+    val endpoint = when (server.network.lowercase()) {
+        "auto" -> server.address
+        "udp" -> if (server.port == 53) server.address else "${server.address}:${server.port}"
+        "dot" -> if (server.port == 853) server.address else "${server.address}:${server.port}"
+        "doh" -> server.rawUri.removePrefix("https://")
+        else -> server.address
+    }
+    return "${server.protocolBadge} • $endpoint"
 }
 
 @Composable

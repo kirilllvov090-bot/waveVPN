@@ -1,15 +1,19 @@
 package com.wavevpn.app.ui.screens.settings
 
 import android.content.Context
+import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.wavevpn.app.data.preferences.SettingsDataStore
 import com.wavevpn.app.data.repository.SubscriptionRepository
 import com.wavevpn.app.data.worker.SubscriptionSyncWorker
 import com.wavevpn.app.domain.model.AppSettings
+import com.wavevpn.app.domain.model.ConnectionState
 import com.wavevpn.app.domain.model.CustomAutoSelectGroup
+import com.wavevpn.app.domain.model.SelectionMode
 import com.wavevpn.app.domain.model.ServerNode
 import com.wavevpn.app.domain.model.ThemeMode
+import com.wavevpn.app.domain.parser.CustomDnsParser
 import com.wavevpn.app.vpn.AmneziaWgCoreWrapper
 import com.wavevpn.app.vpn.TunnelManager
 import com.wavevpn.app.vpn.XrayCoreWrapper
@@ -33,6 +37,9 @@ import javax.inject.Inject
 data class SettingsUiState(
     val settings: AppSettings = AppSettings(),
     val servers: List<ServerNode> = emptyList(),
+    val customDnsServers: List<ServerNode> = emptyList(),
+    val activeDnsServerId: String? = null,
+    val connectingDnsServerId: String? = null,
     val availableNormalizedServerNames: Set<String> = emptySet(),
     val subscriptionCount: Int = 0,
     val serverCount: Int = 0,
@@ -91,24 +98,53 @@ class SettingsViewModel @Inject constructor(
     private val stableServersFlow = subscriptionRepository.serversFlow
         .distinctUntilChanged { old, new ->
             old.size == new.size && old.indices.all { i ->
-                old[i].id == new[i].id && old[i].name == new[i].name && old[i].countryCode == new[i].countryCode
+                old[i].id == new[i].id &&
+                    old[i].name == new[i].name &&
+                    old[i].countryCode == new[i].countryCode &&
+                    old[i].isFavorite == new[i].isFavorite &&
+                    old[i].protocol == new[i].protocol
             }
         }
 
+    private val dnsConnectionIdsFlow = tunnelManager.connectionState
+        .map { state ->
+            when (state) {
+                is ConnectionState.Connected -> {
+                    val activeId = state.server.id.takeIf { state.server.isDnsOnly }
+                    activeId to null
+                }
+                is ConnectionState.Connecting -> {
+                    val connectingId = state.targetServer?.id?.takeIf { state.targetServer.isDnsOnly }
+                    null to connectingId
+                }
+                else -> null to null
+            }
+        }
+        .distinctUntilChanged()
+
+    private val visibleSubCountFlow = subscriptionRepository.subscriptionsFlow
+        .map { subs -> subs.count { it.id != CustomDnsParser.CUSTOM_DNS_SUBSCRIPTION_ID } }
+        .distinctUntilChanged()
+
     val uiState: StateFlow<SettingsUiState> = combine(
         settingsDataStore.settingsFlow,
-        subscriptionRepository.subscriptionsFlow.map { it.size }.distinctUntilChanged(),
+        visibleSubCountFlow,
         stableServersFlow,
-        refreshUi,
-        subscriptionRepository.isSyncingFlow
-    ) { settings, subCount, servers, refresh, repoSyncing ->
-        val normalizedNames = servers.mapTo(HashSet(servers.size)) { it.normalizedName }
+        combine(refreshUi, subscriptionRepository.isSyncingFlow) { r, s -> r to s },
+        dnsConnectionIdsFlow
+    ) { settings, subCount, allServers, (refresh, repoSyncing), (activeDnsId, connectingDnsId) ->
+        val customDnsServers = allServers.filter { it.isDnsOnly }
+        val vpnServers = allServers.filterNot { it.isDnsOnly }
+        val normalizedNames = vpnServers.mapTo(HashSet(vpnServers.size)) { it.normalizedName }
         SettingsUiState(
             settings = settings,
-            servers = servers,
+            servers = vpnServers,
+            customDnsServers = customDnsServers,
+            activeDnsServerId = activeDnsId,
+            connectingDnsServerId = connectingDnsId,
             availableNormalizedServerNames = normalizedNames,
             subscriptionCount = subCount,
-            serverCount = servers.size,
+            serverCount = allServers.size,
             coreVersion = refresh.coreVersion,
             amneziaVersion = refresh.amneziaVersion,
             isNativeLibXray = refresh.isNativeLibXray,
@@ -125,6 +161,56 @@ class SettingsViewModel @Inject constructor(
                 settings = settingsDataStore.getCachedStartupAppSettings()
             )
         )
+
+    fun prepareVpnIntent(): Intent? = tunnelManager.prepareVpnIntent()
+
+    fun createCustomDnsServer(
+        rawAddress: String,
+        customName: String,
+        onResult: (Result<ServerNode>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = subscriptionRepository.addCustomDnsServer(
+                rawAddress = rawAddress,
+                customName = customName
+            )
+            onResult(result)
+        }
+    }
+
+    fun deleteCustomDnsServer(server: ServerNode) {
+        if (!server.isDnsOnly) return
+        viewModelScope.launch {
+            val activeId = (tunnelManager.connectionState.value as? ConnectionState.Connected)?.server?.id
+                ?: (tunnelManager.connectionState.value as? ConnectionState.Connecting)?.targetServer?.id
+            if (activeId == server.id) {
+                tunnelManager.disconnect()
+            }
+            runCatching { subscriptionRepository.deleteCustomDnsServer(server.id) }
+        }
+    }
+
+    fun toggleCustomDnsFavorite(server: ServerNode) {
+        viewModelScope.launch {
+            runCatching {
+                subscriptionRepository.setServerFavorite(server.id, !server.isFavorite)
+            }
+        }
+    }
+
+    fun launchCustomDnsServer(server: ServerNode) {
+        if (!server.isDnsOnly) return
+        viewModelScope.launch {
+            runCatching {
+                settingsDataStore.setSelectionMode(SelectionMode.MANUAL, server.id)
+            }
+            tunnelManager.connect(forceServerId = server.id)
+        }
+    }
+
+    fun disconnectCustomDnsServer() {
+        tunnelManager.disconnect()
+    }
 
     fun refreshAllSubscriptionsNow() {
         if (refreshUi.value.isRefreshing) return

@@ -894,6 +894,7 @@ class XrayCoreWrapper @Inject constructor(
 class RealDelayPinger @Inject constructor(
     @ApplicationContext private val context: Context,
     private val xrayCoreWrapper: XrayCoreWrapper,
+    private val dnsTunnelEngine: DnsTunnelEngine,
     private val okHttpClient: OkHttpClient,
     private val settingsDataStore: SettingsDataStore
 ) : ServerPinger {
@@ -933,6 +934,9 @@ class RealDelayPinger @Inject constructor(
         val outerTimeout = if (cellular) 5800L else 4200L
         withTimeoutOrNull(outerTimeout) {
             when (server.protocol) {
+                VpnProtocol.CUSTOM_DNS -> {
+                    dnsTunnelEngine.probeLatencyMs(server, settings.ipv6Enabled)
+                }
                 VpnProtocol.HYSTERIA2 -> {
                     // Hysteria2 runs over UDP/QUIC; quick DNS reachability in Stage 1, full Xray check in Stage 2
                     measureDnsResolveMs(server.address, settings.ipv6Enabled)
@@ -1062,6 +1066,7 @@ class RealDelayPinger @Inject constructor(
         if (host == "0.0.0.0" || host == "127.0.0.1" || host == "::1" || host == "localhost" || host == "example.com") {
             return false
         }
+        if (server.isDnsOnly) return true
         if (server.uuidOrPassword.isBlank()) return false
         if (server.security.equals("reality", ignoreCase = true) && server.publicKey.isBlank()) {
             return false

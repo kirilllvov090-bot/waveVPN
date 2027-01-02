@@ -72,6 +72,7 @@ class WaveVpnService : VpnService() {
     @Inject lateinit var settingsDataStore: SettingsDataStore
     @Inject lateinit var subscriptionRepository: SubscriptionRepository
     @Inject lateinit var xrayCoreWrapper: XrayCoreWrapper
+    @Inject lateinit var dnsTunnelEngine: DnsTunnelEngine
     @Inject lateinit var realDelayPinger: RealDelayPinger
     @Inject lateinit var okHttpClient: okhttp3.OkHttpClient
 
@@ -308,6 +309,7 @@ class WaveVpnService : VpnService() {
         CoroutineScope(Dispatchers.IO).launch(NonCancellable) {
             val locked = withTimeoutOrNull(800L) {
                 establishMutex.withLock {
+                    runCatching { dnsTunnelEngine.stop() }
                     withTimeoutOrNull(800L) { runCatching { xrayCoreWrapper.stopTunnel() } }
                         ?: runCatching { xrayCoreWrapper.forceStopTunnelNow() }
                     closeTunQuietly()
@@ -316,6 +318,7 @@ class WaveVpnService : VpnService() {
                 true
             }
             if (locked == null) {
+                runCatching { dnsTunnelEngine.stop() }
                 runCatching { xrayCoreWrapper.forceStopTunnelNow() }
                 closeTunQuietly()
                 xrayCoreWrapper.clearProtectCallback()
@@ -384,6 +387,7 @@ class WaveVpnService : VpnService() {
             networkHandoffJob?.cancel()
             monitorJob?.cancel()
             tunPumpJob?.cancel()
+            runCatching { dnsTunnelEngine.stop() }
             val stoppedOld = withTimeoutOrNull(1200L) {
                 runCatching { xrayCoreWrapper.stopTunnel() }
                 true
@@ -399,11 +403,16 @@ class WaveVpnService : VpnService() {
                 return
             }
 
-            establishXrayTunnel(server, mode, settings, generation, startId)
+            if (server.isDnsOnly) {
+                establishDnsOnlyTunnel(server, mode, settings, generation, startId)
+            } else {
+                establishXrayTunnel(server, mode, settings, generation, startId)
+            }
         } catch (ce: CancellationException) {
             Timber.d("establishTunnel cancelled")
             // Ensure partial native tunnel / TUN fd is never leaked on mid-connect cancellation
             withContext(NonCancellable) {
+                runCatching { dnsTunnelEngine.stop() }
                 val stopped = withTimeoutOrNull(900L) {
                     runCatching { xrayCoreWrapper.stopTunnel() }
                     true
@@ -531,6 +540,94 @@ class WaveVpnService : VpnService() {
         updateNotification(
             title = "WaveVPN • ${server.flagEmoji} ${server.name}",
             subtitle = "${server.protocolBadge} • Защищено ($coreLabel)"
+        )
+
+        registerNetworkMonitor()
+        startStatsAndFailoverMonitor(server, settings, generation)
+    }
+
+    private suspend fun establishDnsOnlyTunnel(
+        server: ServerNode,
+        mode: SelectionMode,
+        settings: AppSettings,
+        generation: Long,
+        startId: Int
+    ) {
+        val builder = Builder()
+            .setSession("WaveVPN DNS • ${server.name}")
+            .setMtu(DnsTunnelEngine.DNS_TUN_MTU)
+            .addAddress(DnsTunnelEngine.DNS_TUN_IPV4, 30)
+            .addDnsServer(DnsTunnelEngine.DNS_VIRTUAL_SERVER_IPV4)
+            .addRoute(DnsTunnelEngine.DNS_VIRTUAL_SERVER_IPV4, 32)
+
+        val activeNet = findActivePhysicalNetwork()
+        val isCellular = isNetworkCellular(activeNet)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            builder.setMetered(isCellular)
+        }
+
+        applySplitTunneling(builder, settings, excludeSelf = true)
+
+        if (isStaleConnect(generation)) {
+            releaseForegroundIfIdle(startId, generation)
+            return
+        }
+
+        val dnsResult = withTimeoutOrNull(ESTABLISH_CORE_TIMEOUT_MS) {
+            dnsTunnelEngine.startWithDeferredTun(
+                server = server,
+                settings = settings,
+                protectSocket = { sock -> protect(sock) },
+                protectDatagram = { dg -> protect(dg) },
+                openTun = {
+                    if (isStaleConnect(generation)) return@startWithDeferredTun null
+                    closeTunQuietly()
+                    val pfd = builder.establish() ?: return@startWithDeferredTun null
+                    if (isStaleConnect(generation)) {
+                        runCatching { pfd.close() }
+                        return@startWithDeferredTun null
+                    }
+                    synchronized(tunLock) {
+                        tunInterface = pfd
+                    }
+                    currentServer = server
+                    bindUnderlyingPhysicalNetwork(activeNet)
+                    pfd
+                }
+            )
+        }
+
+        if (dnsResult == null) {
+            runCatching { dnsTunnelEngine.stop() }
+            closeTunQuietly()
+            if (isStaleConnect(generation)) {
+                releaseForegroundIfIdle(startId, generation)
+            } else {
+                tearDownLocked(
+                    "Превышено время подключения к DNS-серверу ${server.address}",
+                    generation,
+                    stopStartId = startId
+                )
+            }
+            return
+        }
+
+        if (isStaleConnect(generation)) {
+            tearDownLocked(null, generation, stopStartId = startId)
+            return
+        }
+
+        if (dnsResult.isFailure) {
+            val msg = dnsResult.exceptionOrNull()?.localizedMessage ?: "не удалось запустить DNS-туннель"
+            tearDownLocked("Ошибка DNS: $msg", generation, stopStartId = startId)
+            return
+        }
+
+        val coreLabel = dnsResult.getOrDefault("DNS")
+        tunnelManager.onServiceConnected(server, mode, coreLabel, generation)
+        updateNotification(
+            title = "WaveVPN DNS • ${server.name}",
+            subtitle = "$coreLabel • Только DNS"
         )
 
         registerNetworkMonitor()
@@ -751,23 +848,28 @@ class WaveVpnService : VpnService() {
                         .getOrDefault(liveSettings)
                     if (wasShowingSpeed && !liveSettings.showSpeedInNotification) {
                         updateNotification(
-                            title = "WaveVPN • ${server.flagEmoji} ${server.name}",
-                            subtitle = "${server.protocolBadge} • Защищено"
+                            title = if (server.isDnsOnly) "WaveVPN DNS • ${server.name}" else "WaveVPN • ${server.flagEmoji} ${server.name}",
+                            subtitle = if (server.isDnsOnly) "${server.protocolBadge} • Только DNS" else "${server.protocolBadge} • Защищено"
                         )
                     }
                     wasShowingSpeed = liveSettings.showSpeedInNotification
 
-                    // Live native core watchdog: if Xray/hev-tunnel crashed unexpectedly while TUN is up,
-                    // recover automatically instead of staying falsely "Connected" with zero internet.
-                    if (!xrayCoreWrapper.isCoreHealthy()) {
+                    // Live native core watchdog: if Xray/hev-tunnel (or DNS engine) stopped unexpectedly while TUN is up,
+                    // recover automatically instead of staying falsely "Connected".
+                    val engineAlive = if (server.isDnsOnly) dnsTunnelEngine.isRunning else xrayCoreWrapper.isCoreHealthy()
+                    if (!engineAlive) {
                         consecutiveCoreDead++
                         if (consecutiveCoreDead >= 2) {
-                            Timber.w("Xray core became unhealthy while connected to %s; triggering recovery", server.name)
-                            if (liveSettings.autoFailover && tunnelManager.isNetworkAvailable()) {
+                            Timber.w("Tunnel engine became unhealthy while connected to %s; triggering recovery", server.name)
+                            if (!server.isDnsOnly && liveSettings.autoFailover && tunnelManager.isNetworkAvailable()) {
                                 tunnelManager.triggerFailover(server.id)
                             } else {
                                 tearDownLocked(
-                                    errorMessage = "Соединение VPN-ядра прервано. Подключитесь повторно.",
+                                    errorMessage = if (server.isDnsOnly) {
+                                        "DNS-туннель был остановлен. Подключитесь повторно."
+                                    } else {
+                                        "Соединение VPN-ядра прервано. Подключитесь повторно."
+                                    },
                                     generation = generation,
                                     stopStartId = lastStartId
                                 )
@@ -779,7 +881,11 @@ class WaveVpnService : VpnService() {
                     }
                 }
 
-                val tunnelStats = xrayCoreWrapper.getTunnelTrafficBytes()
+                val tunnelStats = if (server.isDnsOnly) {
+                    dnsTunnelEngine.getTrafficBytes()
+                } else {
+                    xrayCoreWrapper.getTunnelTrafficBytes()
+                }
                 val (curRx, curTx) = if (tunnelStats != null) {
                     tunnelStats
                 } else {
@@ -805,21 +911,18 @@ class WaveVpnService : VpnService() {
                 if (liveSettings.showSpeedInNotification && ticks % 2 == 0) {
                     val speedLine = "↓ ${formatSpeed(downBps)}   ↑ ${formatSpeed(upBps)} • ${server.protocolBadge}"
                     updateNotification(
-                        title = "WaveVPN • ${server.flagEmoji} ${server.name}",
+                        title = if (server.isDnsOnly) "WaveVPN DNS • ${server.name}" else "WaveVPN • ${server.flagEmoji} ${server.name}",
                         subtitle = speedLine
                     )
                 }
 
                 // Traffic-aware end-to-end health watchdog every 45 seconds for automatic failover:
-                // - Skips probing completely if real downlink traffic is actively flowing through the tunnel
-                //   (eliminating false failover disconnects during active browsing/streaming).
-                // - Probes real forwarding THROUGH the active Xray SOCKS5h tunnel (catching DPI-stalled
-                //   and composite JSON nodes that still answer raw TCP SYN).
-                // - Requires 3 consecutive confirmed failures (4 on cellular) before switching servers.
+                // - Skipped for DNS-only tunnels (user explicitly chose a DNS server).
+                // - Skips probing completely if real downlink traffic is actively flowing through the tunnel.
                 if (ticks % 45 == 0) {
                     val hadRecentDownload = rxBytesSinceLastProbe > 512L
                     rxBytesSinceLastProbe = 0L
-                    if (!liveSettings.autoFailover) {
+                    if (!liveSettings.autoFailover || server.isDnsOnly) {
                         consecutiveFailures = 0
                     } else if (hadRecentDownload) {
                         consecutiveFailures = 0
@@ -882,6 +985,7 @@ class WaveVpnService : VpnService() {
                 monitorJob?.cancel()
                 tunPumpJob?.cancel()
                 lastPhysicalNetworkHandle = -1L
+                runCatching { dnsTunnelEngine.stop() }
                 runCatching { xrayCoreWrapper.forceStopTunnelNow() }
                 closeTunQuietly()
                 currentServer = null
@@ -907,6 +1011,7 @@ class WaveVpnService : VpnService() {
         monitorJob?.cancel()
         tunPumpJob?.cancel()
         lastPhysicalNetworkHandle = -1L
+        runCatching { dnsTunnelEngine.stop() }
         val stopped = withTimeoutOrNull(1100L) {
             runCatching { xrayCoreWrapper.stopTunnel() }
             true

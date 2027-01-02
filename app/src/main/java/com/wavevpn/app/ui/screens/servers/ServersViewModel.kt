@@ -13,6 +13,7 @@ import com.wavevpn.app.domain.model.ConnectionState
 import com.wavevpn.app.domain.model.SelectionMode
 import com.wavevpn.app.domain.model.ServerNode
 import com.wavevpn.app.domain.model.Subscription
+import com.wavevpn.app.domain.parser.CustomDnsParser
 import com.wavevpn.app.domain.usecase.AutoSelectServerUseCase
 import com.wavevpn.app.vpn.TunnelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -41,6 +42,7 @@ enum class ServerFilter {
     ALL,
     FAVORITES,
     FAVORITES_2,
+    DNS,
     FRANCE,
     REALITY,
     HYSTERIA2,
@@ -73,6 +75,7 @@ data class ServersUiState(
     val favoriteServers: List<ServerNode> = emptyList(),
     val favorite2Servers: List<ServerNode> = emptyList(),
     val favorite2ServerIds: Set<String> = emptySet(),
+    val customDnsServers: List<ServerNode> = emptyList(),
     val franceServers: List<ServerNode> = emptyList(),
     val nonMoscowServers: List<ServerNode> = emptyList(),
     val fastestFranceServer: ServerNode? = null,
@@ -174,6 +177,10 @@ class ServersViewModel @Inject constructor(
             ?: (connState as? ConnectionState.Connecting)?.targetServer?.id
         val highlightedId = resolveHighlightedServerId(connState, settings)
 
+        val visibleSubs = subs.filterNot { it.id == CustomDnsParser.CUSTOM_DNS_SUBSCRIPTION_ID }
+        val customDnsServers = servers.filter { it.isDnsOnly }
+        val vpnServers = servers.filterNot { it.isDnsOnly }
+
         val favoriteServers = servers.filter { it.isFavorite }
         val favorite2Servers = ServerNode.resolveFavorite2Servers(
             servers = servers,
@@ -182,15 +189,15 @@ class ServersViewModel @Inject constructor(
             legacyNames = settings.favorite2ServerNames
         )
         val favorite2ServerIds = favorite2Servers.mapTo(HashSet()) { it.id }
-        val franceServers = servers.filter { it.isFrance }
-        val nonMoscowServers = servers.filter { !it.isRussiaOrMoscow }
+        val franceServers = vpnServers.filter { it.isFrance }
+        val nonMoscowServers = vpnServers.filter { !it.isRussiaOrMoscow }
         val fastestFrance = franceServers.minWithOrNull(
             compareBy<ServerNode> { if (it.isReachable) it.latencyMs else Long.MAX_VALUE }
         )
         val fastestNonMoscow = nonMoscowServers.minWithOrNull(
             compareBy<ServerNode> { if (it.isReachable) it.latencyMs else Long.MAX_VALUE }
         )
-        val fastestGlobal = servers.minWithOrNull(
+        val fastestGlobal = vpnServers.minWithOrNull(
             compareBy<ServerNode> { if (it.isReachable) it.latencyMs else Long.MAX_VALUE }
         )
 
@@ -213,6 +220,7 @@ class ServersViewModel @Inject constructor(
             ServerFilter.ALL -> servers
             ServerFilter.FAVORITES -> favoriteServers
             ServerFilter.FAVORITES_2 -> favorite2Servers
+            ServerFilter.DNS -> customDnsServers
             ServerFilter.FRANCE -> franceServers
             ServerFilter.REALITY -> servers.filter { it.security.equals("reality", ignoreCase = true) }
             ServerFilter.HYSTERIA2 -> servers.filter { it.protocol.name == "HYSTERIA2" }
@@ -223,7 +231,7 @@ class ServersViewModel @Inject constructor(
         val displayedNonFavs = servers.filter { !it.isFavorite && matchesQuery(it) }
 
         ServersUiState(
-            subscriptions = subs,
+            subscriptions = visibleSubs,
             servers = servers,
             settings = settings,
             connectionState = connState,
@@ -240,6 +248,7 @@ class ServersViewModel @Inject constructor(
             favoriteServers = favoriteServers,
             favorite2Servers = favorite2Servers,
             favorite2ServerIds = favorite2ServerIds,
+            customDnsServers = customDnsServers,
             franceServers = franceServers,
             nonMoscowServers = nonMoscowServers,
             fastestFranceServer = fastestFrance,
@@ -670,6 +679,30 @@ class ServersViewModel @Inject constructor(
         viewModelScope.launch {
             runCatching { subscriptionRepository.deleteSubscription(subscriptionId) }
             transient.update { it.copy(feedbackMessage = "Подписка удалена") }
+        }
+    }
+
+    fun deleteCustomDnsServer(server: ServerNode) {
+        if (!server.isDnsOnly) return
+        viewModelScope.launch {
+            val activeId = (tunnelManager.connectionState.value as? ConnectionState.Connected)?.server?.id
+                ?: (tunnelManager.connectionState.value as? ConnectionState.Connecting)?.targetServer?.id
+            if (activeId == server.id) {
+                tunnelManager.disconnect()
+            }
+            runCatching { subscriptionRepository.deleteCustomDnsServer(server.id) }
+            transient.update { state ->
+                val resetFilter = if (state.filter == ServerFilter.DNS && uiState.value.customDnsServers.size <= 1) {
+                    ServerFilter.ALL
+                } else {
+                    state.filter
+                }
+                state.copy(
+                    filter = resetFilter,
+                    errorInfo = null,
+                    feedbackMessage = "DNS-сервер «${server.name}» удалён"
+                )
+            }
         }
     }
 

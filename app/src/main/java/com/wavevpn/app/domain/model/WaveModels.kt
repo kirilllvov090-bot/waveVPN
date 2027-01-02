@@ -11,10 +11,14 @@ enum class VpnProtocol(val displayName: String, val scheme: String) {
     SHADOWSOCKS("Shadowsocks", "ss"),
     HYSTERIA2("Hysteria2", "hysteria2"),
     WIREGUARD("WireGuard", "wireguard"),
-    AMNEZIA_WG("AmneziaWG", "awg");
+    AMNEZIA_WG("AmneziaWG", "awg"),
+    CUSTOM_DNS("DNS", "dns");
 
     val isWireGuardFamily: Boolean
         get() = this == WIREGUARD || this == AMNEZIA_WG
+
+    val isDnsOnly: Boolean
+        get() = this == CUSTOM_DNS
 
     companion object {
         fun fromString(value: String): VpnProtocol = when (value.lowercase().trim()) {
@@ -25,6 +29,7 @@ enum class VpnProtocol(val displayName: String, val scheme: String) {
             "hysteria2", "hy2", "hysteria" -> HYSTERIA2
             "wireguard", "wg" -> WIREGUARD
             "amneziawg", "amnezia_wg", "awg" -> AMNEZIA_WG
+            "custom_dns", "dns", "doh", "dot" -> CUSTOM_DNS
             else -> VLESS
         }
     }
@@ -99,11 +104,20 @@ data class ServerNode(
             return trimmed.startsWith("{") && trimmed.contains("\"outbounds\"")
         }
 
+    val isDnsOnly: Boolean
+        get() = protocol.isDnsOnly
+
     val isReachable: Boolean
         get() = latencyMs != null && latencyMs > 0L
 
     val protocolBadge: String
         get() = when {
+            protocol == VpnProtocol.CUSTOM_DNS -> when (network.lowercase()) {
+                "doh" -> "DNS • DoH"
+                "dot" -> "DNS • DoT"
+                "udp" -> "DNS • IP"
+                else -> "DNS • Авто"
+            }
             isRawXrayJson -> {
                 if (extraConfig.contains("\"burstObservatory\"") ||
                     extraConfig.contains("\"observatory\"") ||

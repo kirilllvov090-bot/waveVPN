@@ -142,7 +142,7 @@ class HomeViewModel @Inject constructor(
         val excludedNames = settings.nonMoscowExcludedServerNames
             .map { ServerNode.normalizeName(it) }
             .toSet()
-        val autoEligibleServers = servers.filterNot { it.normalizedName in excludedNames }
+        val autoEligibleServers = servers.filterNot { it.isDnsOnly || it.normalizedName in excludedNames }
         val frNodes = autoEligibleServers.filter { it.isFrance }
         val bestFr = frNodes.minWithOrNull(latencyComparator)
         val nonMoscowNodes = autoEligibleServers.filterNot { it.isMoscow }
@@ -283,24 +283,25 @@ class HomeViewModel @Inject constructor(
                 val servers = runCatching { subscriptionRepository.getAllServers() }.getOrDefault(emptyList())
                 if (servers.isNotEmpty()) {
                     val settings = uiState.value.settings
+                    val vpnServers = servers.filterNot { it.isDnsOnly }
                     val targetPool = when (settings.selectionMode) {
-                        SelectionMode.AUTO_FRANCE -> servers.filter { it.isFrance }.ifEmpty { servers.take(12) }
+                        SelectionMode.AUTO_FRANCE -> vpnServers.filter { it.isFrance }.ifEmpty { vpnServers.take(12) }
                         SelectionMode.AUTO_COUNTRY -> {
                             val code = settings.autoCountryCode
-                            servers.filter { it.countryCode.equals(code, ignoreCase = true) }.ifEmpty { servers.take(12) }
+                            vpnServers.filter { it.countryCode.equals(code, ignoreCase = true) }.ifEmpty { vpnServers.take(12) }
                         }
                         SelectionMode.AUTO_CUSTOM -> {
                             val group = settings.customAutoSelectGroups.firstOrNull { it.id == settings.selectedCustomAutoId }
                             val allowed = group?.serverNames?.map { ServerNode.normalizeName(it) }?.toSet().orEmpty()
-                            servers.filter { it.normalizedName in allowed }.ifEmpty { servers.take(12) }
+                            vpnServers.filter { it.normalizedName in allowed }.ifEmpty { vpnServers.take(12) }
                         }
                         SelectionMode.MANUAL -> {
                             val manual = settings.selectedServerId?.let { id -> servers.firstOrNull { it.id == id } }
                             if (manual != null) listOf(manual) else servers.take(12)
                         }
-                        else -> servers.filterNot {
+                        else -> vpnServers.filterNot {
                             it.isMoscow || it.normalizedName in settings.nonMoscowExcludedServerNames
-                        }.take(16).ifEmpty { servers.take(12) }
+                        }.take(16).ifEmpty { vpnServers.take(12) }
                     }
                     val pendingLatencies = ConcurrentHashMap<String, Long>()
                     val flushJob = viewModelScope.launch(Dispatchers.IO) {
